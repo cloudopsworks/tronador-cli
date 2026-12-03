@@ -2,11 +2,13 @@ package project
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -172,6 +174,14 @@ func (r *Runner) executeSteps(ctx context.Context, detection Detection, plan Ope
 		"project_code": projectCode(r.Opts.WorkDir),
 	}
 	actualCalls := make([]ToolCall, 0, len(steps))
+	var beforeTerraform map[string][sha256.Size]byte
+	if plan.Operation == "terraform-init" {
+		var err error
+		beforeTerraform, err = terraformFileDigests(r.Opts.WorkDir)
+		if err != nil {
+			return Result{}, withDetection(wrapProjectError("project_operation_failed", "inspect existing Terraform files before rendering", err), detection)
+		}
+	}
 	for i := range steps {
 		step := &steps[i]
 		if step.Kind == StepNative {
@@ -185,7 +195,11 @@ func (r *Runner) executeSteps(ctx context.Context, detection Detection, plan Ope
 		}
 		call := *step.Call
 		call.Arguments = renderArguments(call.Arguments, vars)
-		call.Arguments = expandDynamicArguments(r.Opts.WorkDir, call.Arguments)
+		var err error
+		call.Arguments, err = expandDynamicArguments(r.Opts.WorkDir, call.Arguments, beforeTerraform)
+		if err != nil {
+			return Result{}, withDetection(operationStepError(plan.Capability, *step, err, "", "", 1), detection)
+		}
 		step.Call = &call
 		actualCalls = append(actualCalls, call)
 		execution, err := r.executeTool(ctx, call)
@@ -273,24 +287,47 @@ func renderValue(value string, vars map[string]string) string {
 	return value
 }
 
-func expandDynamicArguments(workdir string, arguments []string) []string {
+func expandDynamicArguments(workdir string, arguments []string, beforeTerraform map[string][sha256.Size]byte) ([]string, error) {
 	result := make([]string, 0, len(arguments))
 	for _, argument := range arguments {
 		if argument != "{{terraform-files}}" {
 			result = append(result, argument)
 			continue
 		}
-		matches, err := filepath.Glob(filepath.Join(workdir, "*.tf"))
+		after, err := terraformFileDigests(workdir)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		for _, match := range matches {
-			if info, statErr := os.Lstat(match); statErr == nil && info.Mode().IsRegular() {
-				result = append(result, filepath.Base(match))
+		// Stage what rendering changed, not unrelated dirty or untracked files.
+		var generated []string
+		for name, digest := range after {
+			if beforeTerraform[name] != digest {
+				generated = append(generated, name)
 			}
 		}
+		slices.Sort(generated)
+		result = append(result, generated...)
 	}
-	return result
+	return result, nil
+}
+
+func terraformFileDigests(workdir string) (map[string][sha256.Size]byte, error) {
+	entries, err := os.ReadDir(workdir)
+	if err != nil {
+		return nil, err
+	}
+	digests := make(map[string][sha256.Size]byte)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".tf") {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(workdir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		digests[entry.Name()] = sha256.Sum256(content)
+	}
+	return digests, nil
 }
 
 func parseStepCapture(parser, output string) (string, error) {

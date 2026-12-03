@@ -11,6 +11,7 @@ tronador project detect
 tronador project capabilities
 tronador project init
 tronador project init aws       # Terraform module provider
+tronador project init digitalocean  # Requires a template with the DigitalOcean scaffold
 tronador project version
 tronador project lint
 tronador project format
@@ -116,7 +117,10 @@ engine subcommand from the word `init`.
   structured-file mutations run in Go and do not require the external `yq`
   executable.
 - Terraform modules remove `provider.temp.tf`, then run Boilerplate with the
-  validated provider variable. They do not run `terraform init` or `tofu init`.
+  validated provider variable. The provider marker and root Terraform files
+  created or changed by rendering are staged; unrelated changes stay untouched.
+  Use a module template version that supports the selected provider. The command
+  does not run `terraform init` or `tofu init`.
 - Terragrunt projects run Boilerplate with the existing `.inputs` var files,
   derive `iac_project` from the workdir basename, and then run
   `terragrunt hcl format --exclude-dir .cloudopsworks`. They do not run
