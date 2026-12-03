@@ -106,6 +106,13 @@ as well as applicable `vars/`, `vars/helm/`, `vars/apigw/`, and `vars/preview/`
 YAML. Target YAML supplies the baseline, retaining its active structure, comments,
 and defaults; active repository values overlay it recursively.
 
+In `.cloudopsworks/cloudopsworks-ci.yaml`, legacy `config.protectedSources`
+lists of path strings are merged when both the local and template values are
+lists. The first occurrence of each local path keeps its position; paths found
+only in the template are appended in their template order. Patterns are
+compared exactly, not expanded or alphabetized. Named ruleset mappings,
+scalars, and other configuration lists keep the existing override behavior.
+
 For v5.10+ targets of the `terraform-module` and `terragrunt` templates, the
 target `.cloudopsworks/gitversion.yaml` is authoritative and replaces the
 implementation file's exact content without merging values. Those templates own

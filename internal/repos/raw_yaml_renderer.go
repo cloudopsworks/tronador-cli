@@ -15,19 +15,19 @@ import (
 // which attaches trailing comments to whichever node it happens to emit next.
 // It returns false when a local value cannot be safely placed in the template.
 func renderYAMLTargetBaseline(target, local []byte, targetNode, localNode *yaml.Node) ([]byte, bool) {
-	content, _, ok := renderYAMLTargetBaselineWithPlacements(target, local, targetNode, localNode)
+	content, _, ok := renderYAMLTargetBaselineWithPlacements(target, local, targetNode, localNode, "")
 	return content, ok
 }
 
 // Return commented placements only when the entire raw render is verified.
-func renderYAMLTargetBaselineWithPlacements(target, local []byte, targetNode, localNode *yaml.Node) ([]byte, map[string]bool, bool) {
+func renderYAMLTargetBaselineWithPlacements(target, local []byte, targetNode, localNode *yaml.Node, mergedListPath string) ([]byte, map[string]bool, bool) {
 	targetLines := splitYAMLLines(target)
 	localLines := splitYAMLLines(local)
 	targetSpans := yamlRawSpans(targetLines)
 	localSpans := yamlRawSpans(localLines)
 	replacements := make(map[int]rawReplacement)
 	activated := make(map[string]bool)
-	if !overlayRawYAML(documentRoot(targetNode), documentRoot(localNode), "", targetLines, localLines, targetSpans, localSpans, replacements, activated) {
+	if !overlayRawYAML(documentRoot(targetNode), documentRoot(localNode), "", targetLines, localLines, targetSpans, localSpans, replacements, activated, mergedListPath) {
 		return nil, nil, false
 	}
 	if len(replacements) == 0 {
@@ -299,7 +299,7 @@ func rawYAMLKey(line string) (indent int, key string, commented bool, ok bool) {
 	return indent, key, commented, true
 }
 
-func overlayRawYAML(target, local *yaml.Node, path string, targetLines, localLines []string, targetSpans, localSpans map[string]rawYAMLSpan, replacements map[int]rawReplacement, activated map[string]bool) bool {
+func overlayRawYAML(target, local *yaml.Node, path string, targetLines, localLines []string, targetSpans, localSpans map[string]rawYAMLSpan, replacements map[int]rawReplacement, activated map[string]bool, mergedListPath string) bool {
 	if local == nil || local.Kind != yaml.MappingNode {
 		return false
 	}
@@ -428,7 +428,7 @@ func overlayRawYAML(target, local *yaml.Node, path string, targetLines, localLin
 				}
 				continue
 			}
-			if !overlayRawYAML(targetValue, localValue, childPath, targetLines, localLines, targetSpans, localSpans, replacements, activated) {
+			if !overlayRawYAML(targetValue, localValue, childPath, targetLines, localLines, targetSpans, localSpans, replacements, activated, mergedListPath) {
 				return false
 			}
 			continue
@@ -463,7 +463,11 @@ func overlayRawYAML(target, local *yaml.Node, path string, targetLines, localLin
 				return false
 			}
 		}
-		replacement = preserveTargetKeyComment(targetLines[targetSpan.start:targetSpan.end], preserveSequenceComments(targetLines[targetSpan.start:targetSpan.end], replacement))
+		targetSource := targetLines[targetSpan.start:targetSpan.end]
+		if childPath != mergedListPath {
+			replacement = preserveSequenceComments(targetSource, replacement)
+		}
+		replacement = preserveTargetKeyComment(targetSource, replacement)
 		if !addRawReplacement(replacements, targetSpan, replacement) {
 			return false
 		}

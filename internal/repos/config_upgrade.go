@@ -919,12 +919,18 @@ func mergeYAMLDocument(target, local yamlDocument, name string) ([]byte, []strin
 		}
 		return target.data, warnings, nil
 	}
-	content, activated, rendered := renderYAMLTargetBaselineWithPlacements(target.data, local.data, target.node, local.node)
+	overlay, mergedListPath := overlayProtectedSources(name, target.node, local.node)
+	content, activated, rendered := renderYAMLTargetBaselineWithPlacements(target.data, local.data, target.node, overlay, mergedListPath)
 	if rendered {
 		return content, unmappedYAMLPlacements(documentRoot(target.node), documentRoot(local.node), activated), nil
 	}
 	merged := cloneYAMLNode(target.node)
-	mergeYAMLNodes(merged, local.node, "", &warnings)
+	mergeYAMLNodes(merged, overlay, "", &warnings)
+	if mergedListPath != "" {
+		// The merged list already attached template comments by pattern, not
+		// by index. Keep the same association when raw rendering is unavailable.
+		*protectedSourcesNode(merged) = *protectedSourcesNode(overlay)
+	}
 	warnings = append(warnings, yamlWarningRendererFallback)
 	content, err := yaml.Marshal(merged)
 	if err != nil {
@@ -934,6 +940,74 @@ func mergeYAMLDocument(target, local yamlDocument, name string) ([]byte, []strin
 		return nil, warnings, fmt.Errorf("validate merged YAML %s", name)
 	}
 	return content, warnings, nil
+}
+
+func protectedSourcesNode(doc *yaml.Node) *yaml.Node {
+	node := documentRoot(doc)
+	for _, key := range []string{"config", "protectedSources"} {
+		if node == nil || node.Kind != yaml.MappingNode {
+			return nil
+		}
+		index := mappingIndex(node, key)
+		if index < 0 {
+			return nil
+		}
+		node = node.Content[index+1]
+	}
+	return node
+}
+
+// Legacy protectedSources is a list of path patterns. Preserve the order
+// already configured by the repository and append template-only paths in
+// template order. Named rulesets (maps) and other types use the normal overlay.
+func overlayProtectedSources(name string, target, local *yaml.Node) (*yaml.Node, string) {
+	if name != "cloudopsworks-ci.yaml" {
+		return local, ""
+	}
+	targetList, localList := protectedSourcesNode(target), protectedSourcesNode(local)
+	if !isStringSequence(targetList) || !isStringSequence(localList) {
+		return local, ""
+	}
+	overlay := cloneYAMLNode(local)
+	list := protectedSourcesNode(overlay)
+	templateItems := make(map[string]*yaml.Node, len(targetList.Content))
+	for _, item := range targetList.Content {
+		if _, exists := templateItems[item.Value]; !exists {
+			templateItems[item.Value] = item
+		}
+	}
+	seen := make(map[string]bool, len(list.Content)+len(targetList.Content))
+	items := make([]*yaml.Node, 0, len(list.Content)+len(targetList.Content))
+	for _, item := range list.Content {
+		if seen[item.Value] {
+			continue
+		}
+		if templateItem := templateItems[item.Value]; templateItem != nil && item.LineComment == "" {
+			item.LineComment = templateItem.LineComment
+		}
+		items = append(items, item)
+		seen[item.Value] = true
+	}
+	for _, item := range targetList.Content {
+		if !seen[item.Value] {
+			items = append(items, cloneYAMLNode(item))
+			seen[item.Value] = true
+		}
+	}
+	list.Content = items
+	return overlay, joinRawYAMLPath("config", "protectedSources")
+}
+
+func isStringSequence(node *yaml.Node) bool {
+	if node == nil || node.Kind != yaml.SequenceNode {
+		return false
+	}
+	for _, item := range node.Content {
+		if item.Kind != yaml.ScalarNode || item.Tag != "!!str" {
+			return false
+		}
+	}
+	return true
 }
 
 const (
