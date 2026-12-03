@@ -478,7 +478,7 @@ func buildOperationSteps(binding CapabilityBinding, detection Detection, argumen
 		return []OperationStep{
 			native("remove-provider-temp", "remove stale provider template", "remove-file", map[string]string{"path": "provider.temp.tf", "force": "true"}),
 			tool("boilerplate-init", "render the provider-specific module template", call("boilerplate", "--template-url", ".cloudopsworks/boilerplate/main", "--output-folder", ".", "--var", "provider="+arguments["provider"], "--disable-dependency-prompt", "--non-interactive"), "", "", false),
-			tool("stage-generated-terraform", "stage the provider marker and generated Terraform files", call("git", "add", ".cloudopsworks/.provider", "{{terraform-files}}"), "", "", false),
+			tool("stage-generated-terraform", "stage the provider marker and generated Terraform files", call("git", "--literal-pathspecs", "add", "--", ".cloudopsworks/.provider", "{{terraform-files}}"), "", "", false),
 		}, nil
 	case "terraform-lint":
 		return []OperationStep{

@@ -146,15 +146,70 @@ func TestPlanRejectsNamespaceAndProviderInjection(t *testing.T) {
 	if _, _, err := runner.Plan("init", []string{"aws/credentials"}); err == nil || codeOf(err) != "project_argument_invalid" {
 		t.Fatalf("provider injection error = %v", err)
 	}
-	detection, plan, err := runner.Plan("init", []string{"aws"})
+	for _, provider := range []string{"aws", "digitalocean"} {
+		t.Run(provider, func(t *testing.T) {
+			assertTerraformInitPlan(t, runner, provider)
+		})
+	}
+}
+
+func assertTerraformInitPlan(t *testing.T, runner *Runner, provider string) {
+	t.Helper()
+	detection, plan, err := runner.Plan("init", []string{provider})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if detection.ProfileID != "terraform-module" || len(plan.ToolCalls) != 2 || plan.ToolCalls[0].ToolName != "boilerplate" || !contains(plan.ToolCalls[0].Arguments, "provider=aws") || plan.ToolCalls[1].ToolName != "git" {
+	if detection.ProfileID != "terraform-module" || len(plan.ToolCalls) != 2 || plan.ToolCalls[0].ToolName != "boilerplate" || !contains(plan.ToolCalls[0].Arguments, "provider="+provider) || plan.ToolCalls[1].ToolName != "git" {
 		t.Fatalf("plan = %+v", plan)
 	}
 	if len(plan.Steps) != 3 || plan.Steps[0].Action != "remove-file" || contains(plan.ToolCalls[0].Arguments, "init") {
 		t.Fatalf("terraform init steps = %+v", plan.Steps)
+	}
+}
+
+func TestTerraformInitStagesOnlyRenderedFiles(t *testing.T) {
+	workdir := fixture(t, ".terraform-module")
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(workdir, path), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("module-owned.tf", "# initial\n")
+	write("locals.tf", "# old generated file\n")
+	initializeGitRepository(t, workdir)
+	write("module-owned.tf", "# user work\n")
+	write("not-generated.tf", "# untracked user work\n")
+	runner := mustRunner(t, Options{
+		WorkDir: workdir,
+		ToolPaths: map[string]string{
+			"boilerplate": executable(t, "boilerplate"),
+			"git":         executable(t, "git"),
+		},
+		NoInstallTools: true,
+		ExecuteTool: func(_ context.Context, call ToolCall) (ToolExecution, error) {
+			switch call.ToolName {
+			case "boilerplate":
+				if !contains(call.Arguments, "--var") || !contains(call.Arguments, "provider=digitalocean") {
+					t.Fatalf("boilerplate call = %v", call.Arguments)
+				}
+				write(".cloudopsworks/.provider", "digitalocean\n")
+				write("locals.tf", "# new generated file\n")
+				write("versions.tf", "# new generated file\n")
+			case "git":
+				runGit(t, workdir, call.Arguments...)
+			}
+			return ToolExecution{}, nil
+		},
+	})
+	if _, err := runner.Run(context.Background(), "init", []string{"digitalocean"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := gitOutput(t, workdir, "diff", "--cached", "--name-only"); got != ".cloudopsworks/.provider\nlocals.tf\nversions.tf" {
+		t.Fatalf("staged files = %q", got)
+	}
+	if got := gitOutput(t, workdir, "status", "--short", "--", "module-owned.tf", "not-generated.tf"); !strings.Contains(got, "M module-owned.tf") || !strings.Contains(got, "?? not-generated.tf") {
+		t.Fatalf("unrelated files status = %q", got)
 	}
 }
 

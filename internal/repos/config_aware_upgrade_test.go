@@ -45,6 +45,123 @@ func TestUpgradeCloudOpsworksConfigPreservesValuesAndAddsTargetStructure(t *test
 	assertContainsAll(t, out.String(), "inputs-dev.yaml", "legacy_flag")
 }
 
+func TestUpgradeCloudOpsworksConfigMergesProtectedSourcesInOrder(t *testing.T) {
+	dir, runner, out := configUpgradeRunner(t, false)
+	const path = ".cloudopsworks/cloudopsworks-ci.yaml"
+	writeConfigFixture(t, dir, path, `config:
+  protectedSources:
+    - src/z.go # pinned by local owners
+    - '.github/workflows/*'
+    - '!src/generated.go'
+    - src/z.go
+  reviewers: [local-reviewer]
+`)
+	writeConfigFixture(t, dir, ".template/"+path, `# managed CI policy
+config:
+  protectedSources: # file patterns
+    - OWNERS # owner policy
+    - .github/workflows/* # workflow protection
+    - "src/z.go"
+    - .cloudopsworks/_VERSION
+    - OWNERS
+  reviewers: [template-reviewer]
+  # keep neighboring documentation
+  repoProtection: enabled
+`)
+	state := RepositoryState{WorkDir: dir, BlueprintPath: ".cloudopsworks", VersionFile: ".cloudopsworks/_VERSION"}
+	if err := runner.upgradeCloudOpsworksConfig(state); err != nil {
+		t.Fatal(err)
+	}
+	content := mustRead(t, filepath.Join(dir, path))
+	var got struct {
+		Config struct {
+			ProtectedSources []string `yaml:"protectedSources"`
+			Reviewers        []string
+			RepoProtection   string `yaml:"repoProtection"`
+		}
+	}
+	if err := yaml.Unmarshal([]byte(content), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"src/z.go", ".github/workflows/*", "!src/generated.go", "OWNERS", ".cloudopsworks/_VERSION"}
+	if !reflect.DeepEqual(got.Config.ProtectedSources, want) {
+		t.Fatalf("protectedSources = %q, want %q", got.Config.ProtectedSources, want)
+	}
+	if !reflect.DeepEqual(got.Config.Reviewers, []string{"local-reviewer"}) || got.Config.RepoProtection != "enabled" {
+		t.Fatalf("unexpected sibling configuration: %+v", got.Config)
+	}
+	assertContainsAll(t, content, "# managed CI policy", "protectedSources: # file patterns", "src/z.go # pinned by local owners", "workflows/*' # workflow protection", "OWNERS # owner policy", "# keep neighboring documentation")
+	if strings.Contains(out.String(), yamlWarningRendererFallback) {
+		t.Fatalf("normal block configuration should retain template formatting: %s", out)
+	}
+	if err := runner.upgradeCloudOpsworksConfig(state); err != nil {
+		t.Fatal(err)
+	}
+	if second := mustRead(t, filepath.Join(dir, path)); second != content {
+		t.Fatalf("second upgrade changed content:\n%s\nfirst upgrade:\n%s", second, content)
+	}
+}
+
+func TestMergeTemplateYAMLProtectedSourcesScopeAndTypes(t *testing.T) {
+	const ci = "cloudopsworks-ci.yaml"
+	for _, tc := range []struct {
+		name, file, target, local string
+		want                      any
+	}{
+		{"empty local list", ci, "[OWNERS, Makefile]", "[]", []any{"OWNERS", "Makefile"}},
+		{"local list stays ordered when template list is empty", ci, "[]", "[Makefile, OWNERS]", []any{"Makefile", "OWNERS"}},
+		{"local named ruleset", ci, "[OWNERS]", "{rule: {paths: [src/**], allow: [local]}}", map[string]any{"rule": map[string]any{"paths": []any{"src/**"}, "allow": []any{"local"}}}},
+		{"template named ruleset and local list", ci, "{rule: {paths: [OWNERS]}}", "[src/**]", []any{"src/**"}},
+		{"named rulesets keep normal mapping overlay", ci, "{rule: {paths: [OWNERS], allow: [template]}}", "{rule: {paths: [src/**]}}", map[string]any{"rule": map[string]any{"paths": []any{"src/**"}, "allow": []any{"template"}}}},
+		{"explicit null", ci, "[OWNERS]", "null", nil},
+		{"local scalar", ci, "[OWNERS]", "operator-value", "operator-value"},
+		{"non-string sequence", ci, "[OWNERS]", "[123]", []any{123}},
+		{"unrelated file", "inputs-global.yaml", "[OWNERS]", "[src/**]", []any{"src/**"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := MergeTemplateYAML(tc.file, []byte("config:\n  protectedSources: "+tc.target+"\n"), []byte("config:\n  protectedSources: "+tc.local+"\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Config map[string]any
+			}
+			if err := yaml.Unmarshal(result.Content, &got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Config["protectedSources"], tc.want) {
+				t.Errorf("protectedSources = %#v, want %#v\n%s", got.Config["protectedSources"], tc.want, result.Content)
+			}
+		})
+	}
+}
+
+func TestMergeTemplateYAMLProtectedSourcesFallback(t *testing.T) {
+	target := []byte("config: {protectedSources: [OWNERS, Makefile], reviewers: [template-reviewer]}\n")
+	local := []byte("config:\n  protectedSources:\n    - src/z.go # local pattern\n    - Makefile\n")
+	result, err := MergeTemplateYAML("cloudopsworks-ci.yaml", target, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.RendererFallback {
+		t.Fatal("expected flow-style template mapping without child spans to use semantic fallback")
+	}
+	var got struct {
+		Config struct {
+			ProtectedSources []string `yaml:"protectedSources"`
+			Reviewers        []string
+		}
+	}
+	if err := yaml.Unmarshal(result.Content, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Config.ProtectedSources, []string{"src/z.go", "Makefile", "OWNERS"}) ||
+		!reflect.DeepEqual(got.Config.Reviewers, []string{"template-reviewer"}) {
+		t.Fatalf("unexpected fallback configuration: %+v", got.Config)
+	}
+	assertContainsAll(t, string(result.Content), "# local pattern")
+}
+
 func TestTerraformTemplatesReplaceGitVersionConfigAuthoritatively(t *testing.T) {
 	for _, templateName := range []string{"terraform-module", "terragrunt"} {
 		for _, pre510 := range []bool{false, true} {
