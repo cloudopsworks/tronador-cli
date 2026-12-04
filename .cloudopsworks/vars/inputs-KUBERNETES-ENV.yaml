@@ -1,8 +1,9 @@
 # This file contains the environment variables for the Kubernetes deployment
-# Agents: cloud=aws|gcp|azure ; cloud_type=kubernetes
+# Agents: cloud=aws|gcp|azure|digitalocean ; cloud_type=kubernetes
 # Agents: cloud=aws ; cloud_type=eks
 # Agents: cloud=azure ; cloud_type=aks
 # Agents: cloud=gcp ; cloud_type=gke
+# Agents: cloud=digitalocean ; cloud_type=doks
 environment: "dev|uat|prod|demo"
 #runner_set: "RUNNER-ENV" # Optional: when using self-hosted runners
 #disable_deploy: true
@@ -29,25 +30,20 @@ helm_values_overrides:
 #  ARG2=value2
 #  ARG3=value3
 
-# The following are for cloud specific configurations
-# These will be used to filter the secrets from the secret manager
-# and created as secrets in the Kubernetes cluster, then inyected as environment variables
-# For Azure:
-#azure:
-#  resource_group: RESOURCE_GROUP # Optional: set this if the build and deploy resource groups are the same
-#  build_resource_group: RESOURCE_GROUP # Optional: set this if the build and deploy resource groups are different
-#  deploy_resource_group: RESOURCE_GROUP # Optional: set this if the build and deploy resource groups are different
-#  keyvayult_name: KEYVAULT_NAME
-#  keyvault_secret_filter: KEYVAULT_SECRET_FILTER
-#  external_secrets:                 # If Enabled, secrets path filter will be used to configure the External Secrets Store for automatically fetching secrets from AWS Secrets Manager
-#    enabled: true | false                 # Optional: set this to true if you want to use the External Secrets Store, defaults to false
-#    create_store: true | false            # Optional: set this if you want to create the External Secrets Store
-#    store_name: "external-secrets-store"  # Optional: set this if you want to use an existing External Secrets Store, valid only if create_store is false
-#    refresh_interval: "1h"                # Optional: set this to change the refresh interval of the External Secrets Store
-#    on_change: true | false               # Optional: set this to true if you want to trigger the deployment on change of the secrets
-#  pod_identity:
-#    enabled: true
-#    identity_name: IDENTITY_NAME
+# Cloud-specific configuration
+# Keep the block for the selected cloud only. AKS and DOKS also use the namespace,
+# config_map and secret_files keys above. files_path is relative to
+# .cloudopsworks/values/<environment>/ (or .cloudopsworks/vars/preview/values/ for
+# previews). Only opt-in files are staged. Existing namespaces stay externally owned.
+# For namespaces the release creates:
+# namespace_annotations: {}
+# namespace_labels: {}
+#
+# AKS, GKE and DOKS runtime secret mappings require an existing External Secrets
+# Operator installation. Only secret names and references go into Terraform state.
+# Set secret_files.existing_secret_name to mount an already synced file Secret.
+# Legacy staged file secrets belong in the protected GitHub Environment, not YAML;
+# raw/rendered Secret file bytes are stored in the Terraform plan and state.
 #
 # For AWS
 #aws:
@@ -66,21 +62,63 @@ helm_values_overrides:
 #    enabled: true
 #    iam_role_name: ROLE_NAME
 #
-# For GCP
-#gcp:
-#  region: "GCP_REGION"
-#  project_id: "GCP_PROJECT"
-#  impersonate_sa: "GCP project Service Account e-mail" # Optional: when existing role is same for build and deploy
-#  build_impresonate_sa: "GCP project Service Account e-mail" # Optional: when existing role is different for build and deploy
-#  deploy_impersonate_sa: "GCP project Service Account e-mail" # Optional: when existing role is different for build and deploy
-#  secrets_path_filter: /secrets
-#  external_secrets:                 # If Enabled, secrets path filter will be used to configure the External Secrets Store for automatically fetching secrets from AWS Secrets Manager
-#    enabled: true | false                 # Optional: set this to true if you want to use the External Secrets Store, defaults to false
-#    create_store: true | false            # Optional: set this if you want to create the External Secrets Store
-#    store_name: "external-secrets-store"  # Optional: set this if you want to use an existing External Secrets Store, valid only if create_store is false
-#    refresh_interval: "1h"                # Optional: set this to change the refresh interval of the External Secrets Store
-#    on_change: true | false               # Optional: set this to true if you want to trigger the deployment on change of the secrets
-#  pod_identity:
-#    enabled: true
-#    service_account_name: SERVICE_ACCOUNT_NAME
-
+# For GKE: reuse a store backed by GKE Workload Identity and Google Secret Manager.
+# gcp:
+#   region: GCP_REGION
+#   project_id: GCP_PROJECT
+#   # impersonate_sa: GCP_SERVICE_ACCOUNT_EMAIL # If shared for build and deploy.
+#   # build_impersonate_sa: BUILD_GCP_SERVICE_ACCOUNT_EMAIL
+#   # deploy_impersonate_sa: DEPLOY_GCP_SERVICE_ACCOUNT_EMAIL
+#   external_secrets:
+#     enabled: true
+#     create_store: false
+#     store_name: existing-gcpsm
+#     store_kind: SecretStore
+#     data:
+#       - secret_key: APP_PASSWORD # Key exposed to the application.
+#         remote_key: app-prod-db # Native Google Secret Manager secret ID, not a slash path.
+#         property: password # Optional; select a field from a JSON secret.
+#         version: "1" # Optional; omit to use the backend default.
+# A ClusterSecretStore also works; to create a namespaced store instead, set
+# create_store: true, omit store_name and store_kind, and optionally set
+# service_account_name to an existing federated KSA; set location only for
+# regional Secret Manager.
+# Legacy discovery uses gcp.secrets_path_filter instead of data. It reads
+# payloads in Terraform; keep the existing prefix if migrating an older app.
+#
+# For AKS: provision the cluster, Key Vault and federated KSA with vault access first.
+# azure:
+#   cluster_name: EXISTING_AKS_CLUSTER
+#   resource_group: AKS_RESOURCE_GROUP
+#   create_namespace: false
+#   external_secrets:
+#     enabled: true
+#     create_store: true
+#     azure_key_vault:
+#       vault_name: EXISTING_KEY_VAULT
+#       service_account_name: EXISTING_FEDERATED_KSA
+#     data:
+#       - secret_key: APP_PASSWORD # Key exposed to the application.
+#         remote_key: app-password # Azure Key Vault secret name.
+# To use an existing store, set create_store: false, remove azure_key_vault
+# and set store_name and store_kind (SecretStore or ClusterSecretStore).
+#
+# For DOKS: point container_registry above at registry.digitalocean.com/REGISTRY,
+# allow pulls in the namespace and optionally reuse an existing secrets store.
+# digitalocean:
+#   cluster_name: EXISTING_DOKS_CLUSTER
+#   # cluster_id: EXISTING_DOKS_CLUSTER_UUID # Optional explicit cluster selector.
+#   create_namespace: false
+#   # chart: charts/app # Checkout-relative, or use a named chart and repository:
+#   # chart_repository: https://charts.example.com
+#   # chart_version: 1.2.3
+#   # values_files: []
+#   external_secrets:
+#     enabled: true
+#     store_name: existing-workload-store
+#     store_kind: SecretStore
+#     data:
+#       - secret_key: APP_PASSWORD
+#         remote_key: app-password
+# DOKS CSI mounts can use the stock chart's additionalVolumes and
+# additionalVolumeMounts in helm/values-<environment>.yaml. Never put tokens here.

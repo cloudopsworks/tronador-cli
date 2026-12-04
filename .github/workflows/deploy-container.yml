@@ -10,6 +10,11 @@ name: Deploy Container to Registry
 on:
   workflow_call:
     inputs:
+      native_azure:
+        description: 'Opt into protected Azure deployment with federated identity'
+        type: boolean
+        required: false
+        default: false
       deployment_name:
         required: true
         type: string
@@ -56,7 +61,20 @@ on:
       project_owner:
         required: true
         type: string
+
+      preview:
+        description: Publish a preview image from a trusted same-repository pull request
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      image:
+        description: Published Azure or DigitalOcean image at its immutable digest
+        value: ${{ jobs.deploy-container.outputs.image }}
     secrets:
+      DIGITALOCEAN_REGISTRY_TOKEN:
+        description: Protected environment token for DigitalOcean Container Registry
+        required: false
       token:
         description: 'GitHub Token'
         required: true
@@ -79,30 +97,49 @@ on:
 jobs:
   deploy-container:
     name: 'Deploy Container into environment - Branch: ${{ github.ref_name }} - Env: ${{ inputs.deployment_name }}'
+    if: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) || (!inputs.preview && contains(fromJSON('["push", "create", "workflow_dispatch"]'), github.event_name)) || (inputs.preview && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository) }}
     runs-on: ${{ inputs.runner_set }}
+    environment: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && ((inputs.preview && 'preview') || inputs.deployment_name) || null }}
+    outputs:
+      image: ${{ steps.registry.outputs.image }}
     steps:
       - name: Checkout w/Blueprint
         uses: cloudopsworks/blueprints/cd/checkout@v5.10
         with:
           blueprint_ref: 'v5.10'
+          source_ref: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && (inputs.preview && github.event.pull_request.base.sha || github.sha) || github.ref }}
 
       # Get Pipeline Config
       - name: Get Pipeline Config
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ inputs.native_azure }}
+          expected_cloud: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && inputs.cloud || '' }}
+          expected_cloud_type: ${{ inputs.cloud_type }}
+          expected_deployment_name: ${{ inputs.deployment_name }}
+          publication_preview: ${{ inputs.preview }}
 
       - name: Deploy to Container Registry
+        id: registry
+        if: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) || inputs.preview || steps.config.outputs.deployment_image_required == 'true' }}
         uses: ./bp/cd/deploy/container
         with:
           cloud: ${{ inputs.cloud }}
           environment: ${{ steps.config.outputs.environment }}
-          aws_region: ${{ steps.config.outputs.aws_region != '' && steps.config.outputs.aws_region || inputs.default_aws_region }}
-          aws_sts_role_arn: ${{ steps.config.outputs.build_aws_sts_role_arn != '' && steps.config.outputs.build_aws_sts_role_arn || inputs.default_aws_sts_role_arn }}
-          aws_access_key_id: ${{ secrets.aws_access_key_id }}
-          aws_secret_access_key: ${{ secrets.aws_secret_access_key }}
-          azure_service_id: ${{ secrets.azure_service_id }}
-          azure_service_secret: ${{ secrets.azure_service_secret }}
-          gcp_credentials: ${{ secrets.gcp_credentials }}
-          default_registry_address: ${{ inputs.default_registry_address }}
-          project_key: ${{ inputs.project_key }}
-          project_owner: ${{ inputs.project_owner }}
+          aws_region: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && (steps.config.outputs.aws_region != '' && steps.config.outputs.aws_region || inputs.default_aws_region) || '' }}
+          aws_sts_role_arn: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && (steps.config.outputs.build_aws_sts_role_arn != '' && steps.config.outputs.build_aws_sts_role_arn || inputs.default_aws_sts_role_arn) || '' }}
+          aws_access_key_id: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.aws_access_key_id || '' }}
+          aws_secret_access_key: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.aws_secret_access_key || '' }}
+          native_publication: ${{ inputs.cloud == 'AZURE' && inputs.native_azure }}
+          azure_service_id: ${{ (inputs.native_azure && vars.AZURE_REGISTRY_CLIENT_ID) || (!inputs.native_azure && secrets.azure_service_id) || '' }}
+          azure_service_secret: ${{ !inputs.native_azure && secrets.azure_service_secret || '' }}
+          gcp_credentials: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.gcp_credentials || '' }}
+          default_registry_address: ${{ ((inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && vars.DOCKER_REGISTRY_ADDRESS) || inputs.default_registry_address }}
+          project_key: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && steps.config.outputs.project_key || inputs.project_key }}
+          project_owner: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && steps.config.outputs.project_owner || inputs.project_owner }}
+          token: ${{ secrets.token }}
+          preview: ${{ inputs.preview }}
+          azure_tenant_id: ${{ inputs.cloud == 'AZURE' && inputs.native_azure && vars.AZURE_TENANT_ID || '' }}
+          azure_subscription_id: ${{ inputs.cloud == 'AZURE' && inputs.native_azure && vars.AZURE_SUBSCRIPTION_ID || '' }}
+          digitalocean_token: ${{ inputs.cloud == 'DIGITALOCEAN' && secrets.DIGITALOCEAN_REGISTRY_TOKEN || '' }}

@@ -9,7 +9,8 @@ branch management, and versioning. Do not invoke Makefile targets for these task
   documentation also needs refresh, run `tronador docs targets` first.
 - Use `tronador versions` for branch and version workflows. Before starting a
   feature, verify that the active GitVersion configuration declares the intended
-  `# Agents: WayOfWork=...` policy; missing or contradictory metadata is a blocker.
+  `# Agents: WayOfWork=...` policy. Missing or contradictory metadata blocks a
+  release, except for the verified template source described under [Release Workflow](#release-workflow--use-cw-release).
   `tronador versions feature start "<slug>"` starts from `develop` for GitFlow and
   from the configured primary branch for GitHub Flow or trunk-based development.
   Use the matching `publish` and `finish` subcommands, and use
@@ -338,7 +339,7 @@ Typical examples:
 - `BOT_TOKEN`
 - `BUILD_AWS_ACCESS_KEY_ID` / `BUILD_AWS_SECRET_ACCESS_KEY`
 - `DEPLOYMENT_AWS_ACCESS_KEY_ID` / `DEPLOYMENT_AWS_SECRET_ACCESS_KEY`
-- `BUILD_GCP_CREDENTIALS` / `DEPLOYMENT_GCP_CREDENTIALS`
+- `BUILD_GCP_CREDENTIALS` / `DEPLOY_GCP_CREDENTIALS`
 - `BUILD_AZURE_SERVICE_ID` / `BUILD_AZURE_SERVICE_SECRET`
 - `DEPLOYMENT_AZURE_SERVICE_ID` / `DEPLOYMENT_AZURE_SERVICE_SECRET`
 - runner, registry, region, and state configuration variables
@@ -405,6 +406,162 @@ If you use the CloudOps Works release workflow, keep changes grouped by release 
 - The template is designed for CloudOps Works blueprint-backed automation; if you remove that integration, also prune the related workflows and `.cloudopsworks/` configuration.
 
 ---
+
+### Native Azure and DigitalOcean deployments
+
+**Existing applications:** Azure's new federated deployments are opt-in. Set
+the GitHub Actions configuration variable `AZURE_NATIVE_DEPLOYMENTS=true` at
+repository or organization scope, not just on a GitHub Environment, so the
+initial unprivileged job can select the Azure path. Select `cloud: azure` and
+a supported target in `inputs-global.yaml`. Without the variable, legacy Azure
+GHCR and client-secret registry publication keep their original credentials;
+Azure application, API and preview deployment do not run. DigitalOcean uses
+its native path when `cloud: digitalocean` is selected and does not use OIDC.
+Close outstanding previews with their original provider, opt-in setting, state backend,
+namespace and credentials before changing any of them. A template rollback does not remove a preview.
+
+**Patch upgrade for existing native Azure repositories:** Before running the upgraded
+workflows, change the common deployment caller's
+`id-token: none` to `write` in `.github/workflows/main-build.yml` and, when
+publishing preview images, in `.github/workflows/pr-build.yml`. GitHub permissions
+apply to the entire job, not to a provider step. Leave this permission disabled for
+AWS, GCP and DigitalOcean. Never grant it to the untrusted PR build job itself.
+Recheck these permissions after each template upgrade.
+
+Custom callers of this template's reusable deployment or registry workflow must
+pass `native_azure: true` and grant their Azure-only calling job
+`permissions: {id-token: write}` **in addition to their other required
+permissions**. Do not grant it to AWS/GCP callers or the untrusted PR build job.
+
+Set one `cloud` and `cloud_type` in `.cloudopsworks/vars/inputs-global.yaml`, then copy the matching catalog from the [upgrade mapping below](#step-2--identify-the-deployment-type-for-each-environment-file)
+to `.cloudopsworks/vars/inputs-<environment>.yaml` and replace its placeholders.
+Only the Kubernetes deployment catalog is shared across clouds. The existing deployment and
+preview jobs call the provider-specific Blueprint actions alongside AWS and GCP. Terragrunt
+uses Terraform/OpenTofu to manage only application resources; provision
+the selected target and its registry/state dependencies first.
+
+The Azure and DigitalOcean target files already identify the cloud: put the
+target settings at the root under their workload key, without an outer
+`azure` or `digitalocean` key. Use existing resource names where possible;
+the examples show optional ID alternatives. In the shared Kubernetes and
+preview inputs, put settings directly under `azure`, `digitalocean` or `gcp`.
+These examples require Blueprint v5.10.117 or later. Template workflows follow the
+`v5.10` tag for both the checkout action and the Blueprint code, so new patches
+on that line take effect without another template upgrade.
+
+For Kubernetes secrets, use [Azure Key Vault](https://external-secrets.io/latest/provider/azure-key-vault/)
+on AKS or [Google Secret Manager](https://external-secrets.io/latest/provider/google-secrets-manager/)
+on GKE with the External Secrets Operator. Use an existing store backed by
+a workload identity, or configure a namespaced store with an existing
+federated service account where supported. Explicit mappings in
+`inputs-KUBERNETES-ENV.yaml` keep payloads out of Terraform plans and state.
+Previews can reuse a platform-owned `ClusterSecretStore` scoped to trusted
+preview namespaces and preview-only secrets.
+
+- **Images:** AKS, DOKS, Azure Container Apps, Azure Web App in `image` mode, and
+  DigitalOcean App Platform use the published image digest, never `latest`. DOKS needs
+  DOCR image pull access in the target namespace (including ephemeral preview namespaces).
+  App Platform uses the connected account's DOCR and runs a service or worker, not a Function.
+- **ZIPs and static builds:** Set the top-level `artifact_path` in the environment
+  file to the prebuilt ZIP or static directory relative to the checkout root. For this language use Azure Web App in `image` mode;
+  the Blueprint package module does not have a built-in runtime for it.
+  Prepare Functions as a custom-handler ZIP with root-level `host.json`,
+  the handler executable and function bindings. Static builds need
+  `index.html` and dedicated Storage/Spaces;
+  DigitalOcean Spaces does not configure CDN, DNS, or routing.
+- **Build output:** The starter does not automatically produce an Azure Functions ZIP or a prebuilt static site. Configure your existing build to produce the selected archive or site directory before artifact collection.
+- **Application APIs (AWS and Azure):** Enable `apis.enabled` in
+  `.cloudopsworks/vars/inputs-global.yaml`. Both providers use the same
+  [API list](.cloudopsworks/vars/apigw/apis-global.yaml) and environment
+  files: [dev](.cloudopsworks/vars/apigw/apis-dev.yaml),
+  [uat](.cloudopsworks/vars/apigw/apis-uat.yaml), and
+  [prod](.cloudopsworks/vars/apigw/apis-prod.yaml). Add each `name` and
+  `version` to the shared list. In every API-enabled environment, add a matching
+  entry for each API under `apigw_definitions` for AWS or `azure_apim` for Azure.
+  The deployment uses only the list for the selected cloud. Set each entry's
+  `file_name` to a **stem relative to** the shared `api_files_dir`
+  (default: `apifiles`), without a file extension. Keep AWS artifacts at the
+  top of that directory (for example, `file_name: test` for
+  `apifiles/test.yaml`). Azure reads specs from the checkout and can use
+  `file_name: azure/test` for `apifiles/azure/test.yaml`.
+  The commented `status/v1` examples show where to add a second API: enable it in
+  the shared list and in the selected provider list for each API-enabled environment.
+- **Provider settings:** AWS uses `mapping` and the existing AWS settings.
+  For Azure, set `azure.resource_group` and `azure.api_management_name` once per
+  environment to select an existing APIM service. Set optional defaults under
+  `azure`: `service_url`, `subscription_required`, `required_product_ids`, and
+  `policy_xml`. Set the same field directly on an `azure_apim` entry to replace
+  its default for that API, including `subscription_required: false` or
+  `required_product_ids: []`. Product IDs are read-only prerequisites. A
+  default `policy_xml` is applied to each API separately, never to the service.
+  Each API's `path` defaults to `name/version`; AWS `mapping` has no effect on
+  it. Use a distinct route for each API/version. Adding a version does not
+  create an APIM version set. The platform Terragrunt project owns the APIM
+  service, global policies, products and product associations. If an application
+  already manages a singleton Azure API, keep its existing configuration until the
+  Terraform state handoff has been reviewed. The catalog uses the same backend
+  and will not silently replace the old API.
+- **Try the Azure samples in a test environment:** Fresh templates include
+  [test.yaml](apifiles/azure/test.yaml) and [status.json](apifiles/azure/status.json).
+  `tronador repos upgrade` preserves application-owned API files: in an existing
+  repository, copy these two samples into `<api_files_dir>/azure/` yourself
+  before enabling the demo. If the catalog files are missing too, copy
+  `apis-global.yaml` and the desired `apis-<environment>.yaml` into
+  `.cloudopsworks/vars/apigw/`. Do not overwrite production specs or singleton
+  overlays. Select your existing APIM
+  service by uncommenting the Azure catalog example in `apis-dev.yaml` (remove one
+  leading `# ` from each example line). Leave the UAT/prod examples commented.
+  Enable `status/v1` in both the shared list and
+  the dev Azure list to publish both specs. Use an HTTPS `azure.service_url`
+  that serves `/test` and `/status`, or temporarily set the following
+  [mock-response policy](https://learn.microsoft.com/azure/api-management/mock-response-policy)
+  under `azure:` to test both APIs without a backend:
+
+  ```yaml
+  policy_xml: |-
+    <policies>
+      <inbound>
+        <base />
+        <mock-response status-code="200" content-type="application/json" />
+      </inbound>
+      <backend><base /></backend>
+      <outbound><base /></outbound>
+      <on-error><base /></on-error>
+    </policies>
+  ```
+
+  Use your gateway hostname to request `GET /test-apis/api/2.0/test`
+  and `GET /status/v1/status`. Send your `Ocp-Apim-Subscription-Key` header
+  when the API requires a key. To test an override, place `subscription_required: false`
+  or a different `policy_xml` on the `status/v1` entry; the test API still
+  inherits the shared settings. Remove the mock policy before configuring
+  a real backend.
+- **Previews:** Set `preview.enabled: true` and `preview.kubernetes: true` and
+  configure `preview/inputs.yaml` and `preview/values.yaml` for the existing AKS
+  or DOKS cluster. Previews use a PR-specific namespace and state. Do not enable
+  native blue/green on these targets.
+- **Unsupported on DigitalOcean:** Functions, API Gateway policies (including
+  `apis.enabled: true`), and device testing. Do not select these routes.
+
+**Environment credentials and state:** Use the protected GitHub deployment environment,
+not committed inputs. In Azure, configure OIDC federation with `AZURE_CLIENT_ID`,
+`AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, optional `AZURE_RESOURCE_GROUP`, and
+`AZURE_REGISTRY_CLIENT_ID` for image publication. In DigitalOcean, use scoped
+`DIGITALOCEAN_TOKEN` and (for DOCR publishing) `DIGITALOCEAN_REGISTRY_TOKEN`.
+Set separately scoped `DO_STATE_ACCESS_KEY_ID`/`DO_STATE_SECRET_ACCESS_KEY` and,
+only for Spaces uploads, `SPACES_ACCESS_KEY_ID`/`SPACES_SECRET_ACCESS_KEY`.
+
+Set `DEPLOYMENT_STATE_CONF` in the same environment, without secrets:
+
+```json
+{"type":"azurerm","resource_group_name":"state-rg","storage_account_name":"examplestate","container_name":"tfstate"}
+```
+
+Or for DigitalOcean:
+
+```json
+{"type":"spaces","region":"nyc3","bucket":"example-dedicated-state"}
+```
 
 ## Upgrading from the Template
 
@@ -479,7 +636,7 @@ If the file contains an `# Agents:` line in its header block, read `cloud` and `
 Multiple valid combinations may be listed separated by `|`:
 
 ```yaml
-# Agents: cloud=aws|gcp|azure ; cloud_type=kubernetes
+# Agents: cloud=aws|gcp|azure|digitalocean ; cloud_type=kubernetes
 ```
 
 **Priority 2 — fallback to `inputs-global.yaml`**
@@ -498,6 +655,13 @@ If no `# Agents:` line is present, read the active `cloud` and `cloud_type` valu
 | `gcp`                    | `appengine`                    | `inputs-APPENGINE.yaml`        |
 | `gcp`                    | `cloudrun`                     | `inputs-CLOUDRUN.yaml`         |
 | `aws` / `gcp` / `azure`  | `none` or library mode         | `inputs-LIB-ENV.yaml`          |
+| `digitalocean` | `doks` or `kubernetes` | `inputs-KUBERNETES-ENV.yaml` |
+| `azure` | `webapp` | `inputs-AZURE-WEBAPP-ENV.yaml` |
+| `azure` | `function` | `inputs-AZURE-FUNCTION-ENV.yaml` |
+| `azure` | `containerapp` | `inputs-AZURE-CONTAINERAPP-ENV.yaml` |
+| `azure` | `static` | `inputs-AZURE-STATIC-ENV.yaml` |
+| `digitalocean` | `appplatform` | `inputs-DIGITALOCEAN-APPPLATFORM-ENV.yaml` |
+| `digitalocean` | `static` | `inputs-DIGITALOCEAN-STATIC-ENV.yaml` |
 
 `inputs-global.yaml` always maps to the upstream `inputs-global.yaml` regardless of cloud type.
 
@@ -588,6 +752,20 @@ When a merge cannot be resolved automatically (for example, the upstream templat
 
 All releases **must** be performed using the `cw-release` skill from the CloudOps Works skill set. Do **not** create release branches, hotfix branches, version tags, or release PRs manually — the skill owns the full GitFlow-aware release lifecycle for this repository.
 
+**Template source only:** When GitHub confirms the repository is the canonical
+`cloudopsworks/go-app-template` template and `.cloudopsworks/gitversion.yaml`
+is absent from the checkout, index and primary branch, release the template from
+a feature branch based on `master`, using GitVersion defaults. Do not install a
+preset just to release the template. For a patch, the branch calculation and
+Tronador marker/tag previews must agree on the next patch after the last stable
+release. After the PR merges, operator publication is permitted only if repository
+Actions are disabled, no effective rules require checks, and no CI publisher owns
+the release. If any condition changes, recheck release ownership before tagging.
+
+This exception does not apply to generated applications or forks: select the
+appropriate GitVersion preset there. It does not change their CI or their
+`_VERSION` upgrade marker.
+
 ### When to invoke `cw-release`
 
 Use it whenever you are asked to:
@@ -606,7 +784,7 @@ In Claude Code (CLI, IDE extension, or web):
 
 ### What the skill does
 
-1. Detects the GitVersion flow in use (`gitversion_gitflow.yaml` or `gitversion_githubflow.yaml`).
+1. Verifies the active GitVersion flow, or the canonical template-source exception above.
 2. Reads the repo-local release policy from `.cloudopsworks/cloudopsworks-ci.yaml`.
 3. Drives the shared `tronador` CLI / `gh` release path end-to-end.
 4. Creates the correct branch, PR, tag, and GitHub Release in the right sequence.

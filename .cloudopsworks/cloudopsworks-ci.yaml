@@ -32,6 +32,15 @@ config:
     - OWNERS
     - Makefile
     - .github
+    - .cloudopsworks/.golang
+    - .cloudopsworks/_VERSION
+    - .cloudopsworks/cloudopsworks-ci.yaml
+    - .cloudopsworks/gitversion*.yaml
+    - .cloudopsworks/labeler.yml
+    - .github/workflows/*
+    - .github/workflows/**/*
+    - CODEOWNERS
+    - README-TEMPLATE.md
 
   # Optional only needed if not automatic or protection is true & Further review is needed for merging on Master/Main
   requiredReviewers: 1
@@ -132,4 +141,4 @@ cd:
         targetName: demo2
 
 ############ DO NOT MODIFY BELOW ############
-#workflow-version-tag: v1.3.63 - hash: 58cecea1441ad6a7e52e11adfe644f9088cb7f05
+#workflow-version-tag: v1.3.67 - hash: a3e08ad9b9ea65dd40fd2bdd0cffef2107261002
