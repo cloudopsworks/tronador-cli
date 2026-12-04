@@ -12,7 +12,9 @@ on:
     types:
       - closed
 
-concurrency: pr-close-${{ github.repository }}-${{ github.ref }}
+concurrency:
+  group: pr-close-${{ github.repository }}-${{ github.ref }}
+  queue: max
 
 permissions:
   actions: write
@@ -28,6 +30,9 @@ jobs:
     name: Preload Configuration
     runs-on: ubuntu-latest
     outputs:
+      native_preview_cloud: ${{ steps.preview-provider.outputs.cloud }}
+      native_preview_enabled: ${{ steps.preview-config.outputs.deployment_name != '' && steps.preview-config.outputs.cloud_type != 'none' && steps.preview-config.outputs.has_preview == 'true' }}
+      native_preview_runner: ${{ steps.preview-config.outputs.runner_set || vars.PREVIEW_RUNNER_SET || 'ubuntu-latest' }}
       is_release: ${{ steps.config.outputs.is_release }}
       is_pre_release: ${{ steps.config.outputs.is_pre_release }}
       deployment_name: ${{ steps.config.outputs.deployment_name }}
@@ -51,6 +56,40 @@ jobs:
       - name: Pipeline Configuration
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+
+      # Native preview routing uses trusted base settings, not PR-head inputs.
+      - name: Check out preview base configuration
+        if: github.event.pull_request.base.repo.full_name == github.repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: preview-source
+          persist-credentials: false
+
+      - name: Select native preview provider
+        id: preview-provider
+        uses: actions/github-script@v9
+        env:
+          AZURE_NATIVE_DEPLOYMENTS: ${{ vars.AZURE_NATIVE_DEPLOYMENTS }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const file = 'preview-source/.cloudopsworks/vars/inputs-global.yaml';
+            if (!fs.existsSync(file)) return;
+            const { stdout } = await exec.getExecOutput('yq', ['-r', '.cloud // ""', file], { silent: true });
+            const cloud = stdout.trim().toUpperCase();
+            if (cloud === 'DIGITALOCEAN' || (cloud === 'AZURE' && process.env.AZURE_NATIVE_DEPLOYMENTS === 'true'))
+              core.setOutput('cloud', cloud);
+
+      - name: Read native preview configuration
+        if: steps.preview-provider.outputs.cloud != '' && github.event.pull_request.head.repo.full_name == github.repository
+        id: preview-config
+        uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+          source_path: preview-source
 
       - name: Push Tag
         uses: ./bp/cd/tasks/repo/push-tag
@@ -64,9 +103,12 @@ jobs:
           bot_email: ${{ vars.BOT_EMAIL }}
 
   preview-destroy:
+    if: ${{ !cancelled() && needs.preload.result == 'success' && needs.preload.outputs.native_preview_cloud == '' }}
     name: Destroy Preview Environment
     needs:
       - preload
+      - preview-destroy-native
+      - preview-destroy-native-digitalocean
     runs-on: ${{ needs.preload.outputs.runner_set }}
     steps:
       - name: Checkout w/Blueprint
@@ -76,9 +118,12 @@ jobs:
           blueprint_ref: 'v5.10'
 
       # Get Pipeline Config
+
       - name: Get Pipeline Config
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
 
       - name: Preview Destroy AWS
         if: ${{ steps.config.outputs.has_preview == 'true' && steps.config.outputs.cloud == 'AWS' }}
@@ -101,26 +146,6 @@ jobs:
           pull_request_name: pr${{ github.event.pull_request.number }}
           cluster_name: ${{ vars.PREVIEW_AWS_EKS_CLUSTER_NAME }}
 
-      - name: Preview Destroy Azure
-        if: ${{ steps.config.outputs.has_preview == 'true' && steps.config.outputs.cloud == 'AZURE' }}
-        uses: ./bp/cd/deploy/preview/azure
-        with:
-          destroy: true
-          cloud_type: ${{ steps.config.outputs.cloud }}
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_ID }}
-          azure_service_secret: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_SECRET }}
-          azure_rg: ${{ steps.config.outputs.preview_azure_rg != '' && steps.config.outputs.preview_azure_rg || vars.PREVIEW_AZURE_RESOURCE_GROUP }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
-          release_name: ${{ steps.config.outputs.release_name }}
-          release_version: "v0"
-          project_key: ${{ steps.config.outputs.project_key }}
-          deployment_name: ${{ inputs.deployment_name }}
-          environment: ${{ steps.config.outputs.environment }}
-          container_registry: ${{ vars.PREVIEW_DOCKER_REGISTRY_ADDRESS }}
-          pull_request_name: pr${{ github.event.pull_request.number }}
-          cluster_name: ${{ vars.PREVIEW_AZURE_AKS_CLUSTER_NAME }}
-
       - name: Preview Destroy GCP
         if: ${{ steps.config.outputs.has_preview == 'true' && steps.config.outputs.cloud == 'GCP' }}
         uses: ./bp/cd/deploy/preview/gcp
@@ -132,7 +157,7 @@ jobs:
           gcp_impersonate_sa: ${{ vars.PREVIEW_CGP_IMPERSONATE_SA }}
           gcp_project: ${{ vars.PREVIEW_GCP_PROJECT }}
           gcp_region: ${{ vars.PREVIEW_GCP_REGION }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
           release_name: ${{ steps.config.outputs.release_name }}
           release_version: "v0"
           project_key: ${{ steps.config.outputs.project_key }}
@@ -143,6 +168,138 @@ jobs:
           pull_request_name: pr${{ github.event.pull_request.number }}
           cluster_name: ${{ vars.PREVIEW_GCP_GKE_CLUSTER_NAME }}
           rancher_project_id: ${{ vars.PREVIEW_RANCHER_PROJECT_ID }}
+
+  preview-destroy-native:
+    if: >-
+      needs.preload.outputs.native_preview_cloud == 'AZURE' &&
+      needs.preload.outputs.native_preview_enabled == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'hotfix/'))
+    name: Destroy Native Preview Environment
+    needs:
+      - preload
+    runs-on: ${{ needs.preload.outputs.native_preview_runner }}
+    environment: preview
+    permissions:
+      actions: write
+      contents: write
+      packages: write
+      statuses: write
+      pull-requests: write
+      issues: write
+      checks: write
+      id-token: write
+    concurrency:
+      group: ${{ format('native-preview-{0}-pr{1}', github.repository_id, github.event.pull_request.number) }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Check out trusted native preview configuration
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out Blueprint for native preview
+        uses: actions/checkout@v7
+        with:
+          repository: cloudopsworks/blueprints
+          ref: 'v5.10'
+          path: bp
+          persist-credentials: false
+
+      - name: Get Pipeline Config
+        id: config
+        uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+
+      - name: Preview Destroy Azure
+        if: ${{ steps.config.outputs.cloud == 'AZURE' }}
+        uses: ./bp/cd/deploy/preview/azure
+        with:
+          cloud_type: kubernetes
+          token: ${{ github.token }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
+          release_name: ${{ steps.config.outputs.release_name }}
+          release_version: "v0"
+          project_key: ${{ steps.config.outputs.project_key }}
+          deployment_name: ${{ steps.config.outputs.deployment_name }}
+          environment: ${{ steps.config.outputs.environment }}
+          pull_request_name: pr${{ github.event.pull_request.number }}
+          cluster_name: ${{ vars.PREVIEW_CLUSTER_NAME || vars.PREVIEW_AZURE_AKS_CLUSTER_NAME }}
+          destroy: true
+          azure_service_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_rg: ${{ vars.AZURE_RESOURCE_GROUP || vars.PREVIEW_AZURE_RESOURCE_GROUP }}
+
+  preview-destroy-native-digitalocean:
+    if: >-
+      needs.preload.outputs.native_preview_cloud == 'DIGITALOCEAN' &&
+      needs.preload.outputs.native_preview_enabled == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'hotfix/'))
+    name: Destroy DigitalOcean Preview Environment
+    needs:
+      - preload
+    runs-on: ${{ needs.preload.outputs.native_preview_runner }}
+    environment: preview
+    permissions:
+      actions: write
+      contents: write
+      packages: write
+      statuses: write
+      pull-requests: write
+      issues: write
+      checks: write
+    concurrency:
+      group: ${{ format('native-preview-{0}-pr{1}', github.repository_id, github.event.pull_request.number) }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Check out trusted native preview configuration
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out Blueprint for native preview
+        uses: actions/checkout@v7
+        with:
+          repository: cloudopsworks/blueprints
+          ref: 'v5.10'
+          path: bp
+          persist-credentials: false
+
+      - name: Get Pipeline Config
+        id: config
+        uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+
+      - name: Preview Destroy DigitalOcean
+        if: ${{ steps.config.outputs.cloud == 'DIGITALOCEAN' }}
+        uses: ./bp/cd/deploy/preview/digitalocean
+        with:
+          cloud_type: kubernetes
+          token: ${{ github.token }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
+          release_name: ${{ steps.config.outputs.release_name }}
+          release_version: "v0"
+          project_key: ${{ steps.config.outputs.project_key }}
+          deployment_name: ${{ steps.config.outputs.deployment_name }}
+          environment: ${{ steps.config.outputs.environment }}
+          pull_request_name: pr${{ github.event.pull_request.number }}
+          cluster_name: ${{ vars.PREVIEW_CLUSTER_NAME || vars.PREVIEW_DIGITALOCEAN_DOKS_CLUSTER_NAME }}
+          destroy: true
+          digitalocean_token: ${{ secrets.DIGITALOCEAN_TOKEN }}
+          state_access_key_id: ${{ secrets.DO_STATE_ACCESS_KEY_ID }}
+          state_secret_access_key: ${{ secrets.DO_STATE_SECRET_ACCESS_KEY }}
 
   branch_deletion:
     name: Delete Branch

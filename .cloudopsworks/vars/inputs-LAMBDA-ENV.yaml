@@ -104,12 +104,12 @@ lambda:
   # An invocation role is created automatically when schedules are configured. Scheduler trust is restricted
   # to this account and the selected schedule group. X-Ray is configured on the Lambda below, not on the schedule.
   schedule:
-    enabled: false # (optional) Enable the standalone schedule; can be combined with multiple.; # (optional) Enable or disable singe schedule
+    enabled: false        # (optional) Enable the standalone schedule; can be combined with multiple.
     #schedule_group: "my-schedule-group" # (optional) Existing group name; omitted or empty creates a dedicated group.
     #flexible:
     #  enabled: true
     #  maxWindow: 20 # Minutes
-    expression: "rate(1 hour)" # (optional) Schedule expression (rate, cron, or at); required if enabled is true.; # (optional) Schedule expression, can be cron or rate, required if enabled is true
+    expression: "rate(1 hour)"  # (optional) Schedule expression (rate, cron, or at); required if enabled is true.
     #timezone: "America/Sao_Paulo" # IANA time zone; defaults to UTC.
     #suspended: false
     #payload: {job: "hourly"}    # (optional) Payload encoded as JSON; omitted by default.

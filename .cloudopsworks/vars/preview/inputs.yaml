@@ -5,26 +5,54 @@ config_map:
   mount_point: /var/configmaps
 helm_values_overrides: {}
 
-# The following are for cloud specific configurations
-# These will be used to filter the secrets from the secret manager
-# and created as secrets in the Kubernetes cluster, then inyected as environment variables
-# For Azure:
-#azure:
-#  keyvayult_name: KEYVAULT_NAME
-#  keyvault_secret_filter: KEYVAULT_SECRET_FILTER
-#  pod_identity:
-#    enabled: true
-#    identity_name: IDENTITY_NAME
+# Cloud-specific configuration
+# Keep the block for the selected cloud only. The Blueprint allocates PR-specific
+# namespace and state. Reuse platform-owned ClusterSecretStores restricted to
+# trusted preview namespaces and preview-only secrets. External Secrets Operator
+# must already be installed. Runtime mappings do not put
+# secret values into Terraform state.
 # For AWS
 #aws:
 #  secrets_path_filter: /secrets
 #  pod_identity:
 #    enabled: true
 #    iam_role_name: ROLE_NAME
-# For GCP
-#gcp:
-#  secrets_path_filter: /secrets
-#  pod_identity:
-#    enabled: true
-#    service_account_name: SERVICE_ACCOUNT_NAME
-
+#
+# For GKE: reuse an existing Secret Manager store backed by GKE Workload Identity.
+# gcp:
+#   external_secrets:
+#     enabled: true
+#     create_store: false
+#     store_name: existing-gcpsm
+#     store_kind: ClusterSecretStore
+#     data:
+#       - secret_key: APP_PASSWORD # Key exposed to the application.
+#         remote_key: app-preview-db # Native Google Secret Manager secret ID, not a slash path.
+#         property: password # Optional; select a field from a JSON secret.
+#         version: "1" # Optional; omit to use the backend default.
+#
+# For AKS: configure the existing cluster, then optionally reuse a Key Vault store.
+# azure:
+#   cluster_name: EXISTING_AKS_CLUSTER
+#   resource_group: AKS_RESOURCE_GROUP
+#   external_secrets:
+#     enabled: true
+#     create_store: false
+#     store_name: existing-key-vault-store
+#     store_kind: ClusterSecretStore
+#     data:
+#       - secret_key: APP_PASSWORD
+#         remote_key: app-preview-password
+#
+# For DOKS: the PR namespace must be able to pull DOCR images.
+# container_registry: registry.digitalocean.com/REGISTRY
+# digitalocean:
+#   cluster_name: EXISTING_DOKS_CLUSTER
+#   # cluster_id: EXISTING_DOKS_CLUSTER_UUID # Optional explicit cluster selector.
+#   external_secrets:
+#     enabled: true
+#     store_name: existing-workload-store
+#     store_kind: ClusterSecretStore
+#     data:
+#       - secret_key: APP_PASSWORD
+#         remote_key: app-preview-password

@@ -1,4 +1,5 @@
 environment: uat
+# AWS API Gateway APIs. Match each name/version in apis-global.yaml when deploying on AWS.
 apigw_definitions:
   - name: test
     version: v2
@@ -8,6 +9,35 @@ apigw_definitions:
     stage_variables: # comment out if not needed
       - name: api_variable
         value: api_value
+
+# Azure APIM catalog (opt-in). For a new catalog, remove one leading "# " from
+# every nonblank example line below, then set the existing APIM service. Keep this
+# example commented for AWS and for existing Azure singleton deployments.
+# azure_apim:
+#   - name: test
+#     version: v2
+#     file_name: azure/test # Azure spec stem under the shared api_files_dir.
+#     path: test-apis/api/2.0 # Optional Azure route; defaults to name/version.
+#     display_name: Test API v2
+#   # Optional second API. Also enable status/v1 in apis-global.yaml.
+#   # - name: status
+#   #   version: v1
+#   #   file_name: azure/status
+
+# azure:
+#   # Existing APIM service managed by the platform's Terragrunt project.
+#   resource_group: example-apim-uat-rg
+#   api_management_name: example-apim-uat
+
+#   # Optional defaults for every azure_apim entry in this environment.
+#   # service_url: https://backend.example.com # Backend URL.
+#   # subscription_required: true # An API entry can override this with false.
+#   # Checks existence only; does not link products. An API can override with [].
+#   # required_product_ids: [existing-product-id]
+#   # The default policy is applied to each API individually, never to the APIM service.
+#   # policy_xml: |-
+#   #   <policies><inbound><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>
+
 aws:
   stage: uat
   stage_only: false
@@ -56,7 +86,7 @@ aws:
   #custom_parameters: # This enables to use custom ${} parameters within the API definition files
   #  - name: url
   #    value: test-api.dev.sample.com
-  stage_variables: # comment out if not needed or lambda function does not require stage variables
+  stage_variables:  # comment out if not needed or lambda function does not require stage variables
     - name: url
       value: test-api.uat.sample.com
   #lambda_options: # Available for HTTP APIs only
