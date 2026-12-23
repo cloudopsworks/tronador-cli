@@ -13,6 +13,7 @@ namespace: NAMESPACE
 secret_files:
   enabled: false
   #files_path: values/secrets
+  #expand_secrets: false  # AWS with aws.external_secrets.enabled only: true renders secret files with pulled Secrets Manager values (stored in Terraform state); false copies them as-is. Default: false.
   mount_point: /app/secrets
 config_map:
   enabled:  false
@@ -58,6 +59,10 @@ helm_values_overrides:
 #    store_name: "external-secrets-store"  # Optional: set this if you want to use an existing External Secrets Store, valid only if create_store is false
 #    refresh_interval: "1h"                # Optional: set this to change the refresh interval of the External Secrets Store
 #    on_change: true | false               # Optional: set this to true if you want to trigger the deployment on change of the secrets
+#    store:                                # Optional: SecretStore authentication, only used when create_store is true
+#      iam_role_arn: arn:aws:iam::ACCOUNT_ID:role/ROLE_NAME  # Optional: IAM role ARN the SecretStore assumes; takes precedence over iam_role_name
+#      iam_role_name: ROLE_NAME            # Optional: IAM role name the SecretStore assumes (resolved to its ARN); ignored when iam_role_arn is set
+#      auth_service_account: SA_NAME       # Optional: service account in the release namespace whose IRSA token authenticates to AWS; default is the External Secrets controller identity
 #  pod_identity:
 #    enabled: true
 #    iam_role_name: ROLE_NAME

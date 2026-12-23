@@ -103,7 +103,13 @@ jobs:
           bot_email: ${{ vars.BOT_EMAIL }}
 
   preview-destroy:
-    if: ${{ !cancelled() && needs.preload.result == 'success' && needs.preload.outputs.native_preview_cloud == '' }}
+    if: |
+      needs.preload.result == 'success' &&
+      !cancelled() &&
+      needs.preload.outputs.native_preview_cloud == '' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'hotfix/'))
     name: Destroy Preview Environment
     needs:
       - preload

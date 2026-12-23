@@ -1,3 +1,14 @@
+<!--
+##
+# (c) 2021-2026
+#     Cloud Ops Works LLC - https://cloudops.works/
+#     Find us on:
+#       GitHub: https://github.com/cloudopsworks
+#       WebSite: https://cloudops.works
+#     Distributed Under Apache v2.0 License
+#
+-->
+
 # Go Application Template
 
 ## Agent command policy
@@ -339,7 +350,9 @@ Typical examples:
 - `BOT_TOKEN`
 - `BUILD_AWS_ACCESS_KEY_ID` / `BUILD_AWS_SECRET_ACCESS_KEY`
 - `DEPLOYMENT_AWS_ACCESS_KEY_ID` / `DEPLOYMENT_AWS_SECRET_ACCESS_KEY`
-- `BUILD_GCP_CREDENTIALS` / `DEPLOY_GCP_CREDENTIALS`
+- `BUILD_GCP_CREDENTIALS` — GitHub Actions secret used for GCP container registry publication.
+- `DEPLOY_GCP_CREDENTIALS` — GitHub Actions secret used for GCP application deployment, environment unlock, and destroy. Reusable workflows accept it as `gcp_credentials` and may expose it to Terraform or OpenTofu as `GOOGLE_CREDENTIALS`; neither name is a separate GitHub secret to configure. The PR preview job also uses the deployment secret for its job-level `GOOGLE_CREDENTIALS`.
+- `PREVIEW_GCP_CREDENTIALS` — GitHub Actions secret passed directly to the GCP preview deployment and teardown actions.
 - `BUILD_AZURE_SERVICE_ID` / `BUILD_AZURE_SERVICE_SECRET`
 - `DEPLOYMENT_AZURE_SERVICE_ID` / `DEPLOYMENT_AZURE_SERVICE_SECRET`
 - runner, registry, region, and state configuration variables

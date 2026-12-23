@@ -1,0 +1,557 @@
+##
+# (c) 2021-2026
+#     Cloud Ops Works LLC - https://cloudops.works/
+#     Find us on:
+#       GitHub: https://github.com/cloudopsworks
+#       WebSite: https://cloudops.works
+#     Distributed Under Apache v2.0 License
+#
+name: Repository Cleanup Job
+
+on:
+  schedule:
+    - cron: '0 23 * * *' # Every day at 23:00 UTC
+  workflow_dispatch:
+
+# Explicit BOT_TOKEN inputs only. github-script requires a nonblank token;
+# don't grant the workflow token access or supply it as a fallback.
+permissions: {}
+concurrency:
+  group: repository-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup-stale-branches:
+    name: Cleanup Stale Branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ vars.CLEANUP_STALE_PR_BRANCHES == 'true' }}
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          BRANCH_STALE_LIMIT: ${{ vars.BRANCH_STALE_LIMIT_DAYS != '' && vars.BRANCH_STALE_LIMIT_DAYS || '180' }}
+        with:
+          github-token: ${{ secrets.BOT_TOKEN }}
+          retries: 0
+          debug: false
+          script: |
+            // Opt-in branch sweep runs before closing PRs so its initial exclusions survive.
+            // REST branch listings carry a SHA, not an age: use that commit's committer UTC clock.
+            // Recheck default, open local PR refs and current head/protection before deleting.
+            // These reads and deleteRef aren't atomic. Stop on uncertain coverage/API errors;
+            // don't retry writes (an error need not mean the server didn't act).
+            const { rest } = github;
+            const repo = context.repo;
+            const counters = { scanned: 0, eligible: 0, attempted: 0, accepted: 0, failed: 0 };
+            const skipped = Object.create(null);
+            const skip = (reason) => { skipped[reason] = (skipped[reason] ?? 0) + 1; };
+            class CleanupError extends Error {}
+            const requireSafe = (condition, reason) => { if (!condition) throw new CleanupError(reason); };
+            const id = (value) => Number.isSafeInteger(value) && value > 0;
+            const request = () => ({ signal: AbortSignal.timeout(15_000) });
+            const now = Date.now();
+            const timestamp = (value) => {
+              // Reject local/ambiguous or normalized-invalid dates; GitHub supplies UTC.
+              const match = typeof value === 'string' && /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,3}))?Z$/.exec(value);
+              if (!match || match[0] !== value) return NaN;
+              const time = Date.parse(value);
+              const canonical = `${match[1]}.${(match[2] ?? '').padEnd(3, '0')}Z`;
+              return Number.isFinite(time) && new Date(time).toISOString() === canonical ? time : NaN;
+            };
+            const sha = (value) => typeof value === 'string' && value.length === 40 && /^[0-9a-f]+$/.test(value);
+            const validRef = (value) => typeof value === 'string' && value.length > 0 && value !== '@' &&
+              !/[\s\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes('..') && !value.includes('@{') &&
+              !value.endsWith('.') && value.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
+
+            // Let Octokit follow Link pagination. Validate advertised extent when
+            // present, and reject missing/overlapping pages before using the snapshot.
+            async function snapshot(method, params, identity) {
+              const records = new Map();
+              let page = 0;
+              let last;
+              let more;
+              // Validate the raw shape before Octokit normalizes empty bodies to [].
+              const readPage = Object.assign(async (options) => {
+                const response = await method({ ...options, request: request() });
+                requireSafe(response.status === 200 && Array.isArray(response.data), 'Malformed REST list page');
+                return response;
+              }, { endpoint: method.endpoint });
+              for await (const { data, headers, url } of github.paginate.iterator(readPage, { ...repo, ...params, per_page: 100 })) {
+                page++;
+                // A real REST response has a URL; reject Octokit's synthetic 409-to-empty response.
+                requireSafe(url && page <= 100 && data.length <= 100 &&
+                  (page === 1 || data.length > 0), 'Incomplete or excessive list scan');
+                const link = headers.link ?? '';
+                const end = /<([^>]+)>;\s*rel="last"/.exec(link);
+                if (end) {
+                  const advertised = Number(new URL(end[1]).searchParams.get('page'));
+                  requireSafe(id(advertised) && advertised >= page && advertised <= 100 &&
+                    (last === undefined || last === advertised), 'Changed or excessive list extent');
+                  last = advertised;
+                }
+                more = /;\s*rel="next"/.test(link);
+                requireSafe((last === undefined || more === (page < last)) && (!more || data.length === 100),
+                  'Incomplete list coverage');
+                for (const item of data) {
+                  const key = identity(item);
+                  requireSafe(key !== undefined && !records.has(key), 'Invalid or overlapping list identity');
+                  records.set(key, item);
+                }
+              }
+              requireSafe(page > 0 && !more, 'List ended before its last page');
+              return records;
+            }
+
+            async function repository() {
+              const { data } = await rest.repos.get({ ...repo, request: request() });
+              requireSafe(id(data?.id) && data.full_name?.toLowerCase() === `${repo.owner}/${repo.repo}`.toLowerCase() &&
+                validRef(data.default_branch), 'Repository identity or default branch is unclear');
+              return data;
+            }
+
+            async function openRefs(repository) {
+              const pulls = await snapshot(rest.pulls.list, { state: 'open', sort: 'created', direction: 'asc' },
+                (pull) => id(pull?.number) && pull.state === 'open' ? pull.number : undefined);
+              const refs = new Set();
+              for (const pull of pulls.values()) {
+                for (const side of [pull.head, pull.base]) {
+                  requireSafe(validRef(side?.ref), 'Open PR has an unknown ref');
+                  const other = side.repo;
+                  // Exclude only confirmed foreign refs; a deleted fork or inconsistent
+                  // repository identity must not expose a branch with the same local name.
+                  if (!id(other?.id) || typeof other.full_name !== 'string' || !/^[^/]+\/[^/]+$/.test(other.full_name) ||
+                      other.id === repository.id || other.full_name.toLowerCase() === repository.full_name.toLowerCase()) {
+                    refs.add(side.ref);
+                  }
+                }
+              }
+              return refs;
+            }
+            // Numbered pages can shift even when all observed IDs and links look valid.
+            // Probe each role separately: an empty first page without pagination is required.
+            async function hasOpenRef(repository, name, side) {
+              const filter = side === 'head' ? { head: `${repo.owner}:${name}` } : { base: name };
+              const response = await rest.pulls.list({
+                ...repo, state: 'open', ...filter, per_page: 1, page: 1, request: request(),
+              });
+              const { status, data, headers, url } = response ?? {};
+              requireSafe(status === 200 && typeof url === 'string' && url.length > 0 &&
+                headers && typeof headers === 'object' && !Array.isArray(headers) &&
+                (headers.link === undefined || typeof headers.link === 'string') &&
+                Array.isArray(data) && data.length <= 1, 'Malformed filtered open PR response');
+              if (data.length === 0) {
+                requireSafe(!headers.link, 'Incomplete filtered open PR response');
+                return false;
+              }
+              const pull = data[0];
+              const ref = pull?.[side];
+              const other = ref?.repo;
+              requireSafe(id(pull?.number) && pull.state === 'open' && ref?.ref === name &&
+                other?.id === repository.id && typeof other.full_name === 'string' &&
+                other.full_name.toLowerCase() === repository.full_name.toLowerCase(), 'Ambiguous filtered open PR response');
+              return true;
+            }
+
+            try {
+              const raw = process.env.BRANCH_STALE_LIMIT;
+              const amount = Number(raw);
+              const limit = amount * 86_400_000;
+              requireSafe(!/\D/.test(raw) && id(amount) && Number.isSafeInteger(limit), 'Invalid cleanup threshold');
+              const stale = (value) => now - timestamp(value) > limit;
+              const initial = await repository();
+              const branches = await snapshot(rest.repos.listBranches, {}, (branch) => validRef(branch?.name) ? branch.name : undefined);
+              counters.scanned = branches.size;
+              const protectedRefs = await openRefs(initial);
+              const candidates = [];
+              for (const [name, branch] of branches) {
+                requireSafe(typeof branch.protected === 'boolean' && sha(branch.commit?.sha), 'Unknown branch protection or head');
+                if (name === initial.default_branch || branch.protected || protectedRefs.has(name)) {
+                  skip('default-protected-or-open-pr'); continue;
+                }
+                const head = branch.commit.sha;
+                const { data: commit } = await rest.repos.getCommit({ ...repo, ref: head, request: request() });
+                requireSafe(commit?.sha === head, 'Commit did not match the requested branch head');
+                if (stale(commit.commit?.committer?.date)) candidates.push([name, head]);
+                else skip('recent-or-invalid-commit-date');
+              }
+              counters.eligible = candidates.length;
+              for (const [name, head] of candidates) {
+                const current = await repository();
+                requireSafe(current.id === initial.id, 'Repository changed during scan');
+                if (name === current.default_branch || (await openRefs(current)).has(name)) {
+                  skip('new-default-or-open-pr'); continue;
+                }
+                if (await hasOpenRef(current, name, 'head') || await hasOpenRef(current, name, 'base')) {
+                  skip('new-default-or-open-pr'); continue;
+                }
+                let branch;
+                try {
+                  ({ data: branch } = await rest.repos.getBranch({ ...repo, branch: name, request: request() }));
+                } catch (error) {
+                  if (error?.status !== 404) throw error;
+                  skip('branch-unavailable'); continue;
+                }
+                if (branch?.name !== name || branch.protected !== false || branch.protection?.enabled === true ||
+                    branch.commit?.sha !== head) {
+                  skip('ref-moved-or-protection-unclear'); continue;
+                }
+                core.info(`Requesting deletion of branch at commit ${head}`);
+                counters.attempted++;
+                const result = await rest.git.deleteRef({ ...repo, ref: `heads/${name}`, request: request() });
+                requireSafe(result.status === 204, 'Branch deletion was not confirmed');
+                counters.accepted++;
+              }
+            } catch (error) {
+              counters.failed++;
+              // Octokit errors may include request headers and untrusted response bodies.
+              const reason = error instanceof CleanupError ? error.message :
+                id(error?.status) ? `REST status ${error.status}` : 'REST request or script failed';
+              core.setFailed(reason);
+            } finally {
+              core.info(Object.entries(counters).map(([key, value]) => `${key}=${value}`).join(' ') +
+                ` skipped=${JSON.stringify(skipped)}`);
+            }
+
+  stale-branches:
+    name: Cleanup Stale PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ vars.CLEANUP_STALE_PR_BRANCHES == 'true' }}
+    needs: cleanup-stale-branches
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          PR_STALE_LIMIT: ${{ vars.PR_STALE_LIMIT_DAYS != '' && vars.PR_STALE_LIMIT_DAYS || '30' }}
+        with:
+          github-token: ${{ secrets.BOT_TOKEN }}
+          retries: 0
+          debug: false
+          script: |
+            // Same opt-in as branches, but only after its sweep succeeds. Use updated_at
+            // inactivity and the bot's comment so a normal pull_request closed event fires.
+            // Check paginated comments and reviews (not just timestamps), and PR state,
+            // clock and refs again after commenting. Missing evidence/API errors leave the PR
+            // open; another writer can still act between the last read and the close.
+            const { rest } = github;
+            const repo = context.repo;
+            const counters = { scanned: 0, eligible: 0, attempted: 0, accepted: 0, failed: 0 };
+            const skipped = Object.create(null);
+            const skip = (reason) => { skipped[reason] = (skipped[reason] ?? 0) + 1; };
+            class CleanupError extends Error {}
+            const requireSafe = (condition, reason) => { if (!condition) throw new CleanupError(reason); };
+            const id = (value) => Number.isSafeInteger(value) && value > 0;
+            const request = () => ({ signal: AbortSignal.timeout(15_000) });
+            const now = Date.now();
+            const timestamp = (value) => {
+              // Reject local/ambiguous or normalized-invalid dates; GitHub supplies UTC.
+              const match = typeof value === 'string' && /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,3}))?Z$/.exec(value);
+              if (!match || match[0] !== value) return NaN;
+              const time = Date.parse(value);
+              const canonical = `${match[1]}.${(match[2] ?? '').padEnd(3, '0')}Z`;
+              return Number.isFinite(time) && new Date(time).toISOString() === canonical ? time : NaN;
+            };
+            const sha = (value) => typeof value === 'string' && value.length === 40 && /^[0-9a-f]+$/.test(value);
+            const validRef = (value) => typeof value === 'string' && value.length > 0 && value !== '@' &&
+              !/[\s\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes('..') && !value.includes('@{') &&
+              !value.endsWith('.') && value.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
+
+            // Let Octokit follow Link pagination. Validate advertised extent when
+            // present, and reject missing/overlapping pages before using the snapshot.
+            async function snapshot(method, params, identity) {
+              const records = new Map();
+              let page = 0;
+              let last;
+              let more;
+              // Validate the raw shape before Octokit normalizes empty bodies to [].
+              const readPage = Object.assign(async (options) => {
+                const response = await method({ ...options, request: request() });
+                requireSafe(response.status === 200 && Array.isArray(response.data), 'Malformed REST list page');
+                return response;
+              }, { endpoint: method.endpoint });
+              for await (const { data, headers, url } of github.paginate.iterator(readPage, { ...repo, ...params, per_page: 100 })) {
+                page++;
+                // A real REST response has a URL; reject Octokit's synthetic 409-to-empty response.
+                requireSafe(url && page <= 100 && data.length <= 100 &&
+                  (page === 1 || data.length > 0), 'Incomplete or excessive list scan');
+                const link = headers.link ?? '';
+                const end = /<([^>]+)>;\s*rel="last"/.exec(link);
+                if (end) {
+                  const advertised = Number(new URL(end[1]).searchParams.get('page'));
+                  requireSafe(id(advertised) && advertised >= page && advertised <= 100 &&
+                    (last === undefined || last === advertised), 'Changed or excessive list extent');
+                  last = advertised;
+                }
+                more = /;\s*rel="next"/.test(link);
+                requireSafe((last === undefined || more === (page < last)) && (!more || data.length === 100),
+                  'Incomplete list coverage');
+                for (const item of data) {
+                  const key = identity(item);
+                  requireSafe(key !== undefined && !records.has(key), 'Invalid or overlapping list identity');
+                  records.set(key, item);
+                }
+              }
+              requireSafe(page > 0 && !more, 'List ended before its last page');
+              return records;
+            }
+
+            // Fingerprint mutable PR data independently of updated_at: our own comment
+            // changes that clock. Never log the projection or any untrusted user content.
+            function fingerprint(pull) {
+              const side = (ref) => validRef(ref?.ref) && sha(ref.sha) && id(ref.repo?.id) &&
+                typeof ref.repo.full_name === 'string' ? [ref.ref, ref.sha, ref.repo.id, ref.repo.full_name] : undefined;
+              const head = side(pull.head);
+              const base = side(pull.base);
+              if (!head || !base) return undefined;
+              return JSON.stringify([head, base, pull.title, pull.body, pull.draft, pull.locked, pull.review_comments,
+                pull.milestone?.id, pull.labels?.map((label) => label.id),
+                pull.assignees?.map((assignee) => assignee.id), pull.requested_reviewers?.map((reviewer) => reviewer.id),
+                pull.requested_teams?.map((team) => team.id)]);
+            }
+            const comments = (number) => snapshot(rest.issues.listComments, { issue_number: number },
+              (comment) => id(comment?.id) ? comment.id : undefined);
+            const reviews = (number) => snapshot(rest.pulls.listReviews, { pull_number: number },
+              (review) => id(review?.id) ? review.id : undefined);
+            async function getPull(number) {
+              try {
+                const { data } = await rest.pulls.get({ ...repo, pull_number: number, request: request() });
+                return data;
+              } catch (error) {
+                if (error?.status !== 404) throw error;
+              }
+            }
+            function commentFingerprint(comment) {
+              if (!id(comment?.id) || !id(comment.user?.id) || typeof comment.body !== 'string' ||
+                  !Number.isFinite(timestamp(comment.created_at)) || !Number.isFinite(timestamp(comment.updated_at))) return undefined;
+              return JSON.stringify([comment.id, comment.user.id, comment.body, comment.created_at, comment.updated_at]);
+            }
+            const reviewFingerprint = (review) => JSON.stringify([review.state, review.submitted_at, review.body, review.commit_id]);
+            try {
+              const raw = process.env.PR_STALE_LIMIT;
+              const amount = Number(raw);
+              const limit = amount * 86_400_000;
+              requireSafe(!/\D/.test(raw) && id(amount) && Number.isSafeInteger(limit), 'Invalid cleanup threshold');
+              const stale = (value) => now - timestamp(value) > limit;
+              const pulls = await snapshot(rest.pulls.list, { state: 'open', sort: 'updated', direction: 'asc' },
+                (pull) => id(pull?.number) ? pull.number : undefined);
+              counters.scanned = pulls.size;
+              counters.comments = 0;
+              for (const [number, initial] of pulls) {
+                if (initial.state !== 'open' || initial.merged === true || !stale(initial.updated_at)) {
+                  skip('closed-recent-or-invalid-date'); continue;
+                }
+                const before = await comments(number);
+                const signatures = new Map([...before].map(([commentId, comment]) => [commentId, commentFingerprint(comment)]));
+                if ([...signatures.values()].some((value) => !value)) { skip('unclear-comment-history'); continue; }
+                const beforeReviews = await reviews(number);
+                const current = await getPull(number);
+                if (current?.number !== number || current.state !== 'open' || current.merged !== false ||
+                    current.updated_at !== initial.updated_at || !stale(current.updated_at)) {
+                  skip('pr-state-or-activity-changed'); continue;
+                }
+                if (!Number.isSafeInteger(current.comments) || current.comments !== before.size) {
+                  skip('pr-count-changed-or-unclear'); continue;
+                }
+                const identity = fingerprint(current);
+                // List/Get representations differ; the clock and both commits must still
+                // match the initial snapshot independently of the full fresh projection.
+                if (!identity || initial.head?.sha !== current.head.sha || initial.base?.sha !== current.base.sha ||
+                    initial.head?.ref !== current.head.ref || initial.base?.ref !== current.base.ref ||
+                    initial.head?.repo?.id !== current.head.repo.id || initial.base?.repo?.id !== current.base.repo.id) {
+                  skip('pr-refs-changed-or-unclear'); continue;
+                }
+                const latest = Math.max(-Infinity, ...[...before.values()].map((comment) => timestamp(comment.updated_at)));
+                if (latest > timestamp(current.updated_at)) { skip('comment-newer-than-pr'); continue; }
+                if ([...beforeReviews.values()].some(({ submitted_at }) => submitted_at != null &&
+                    !(timestamp(submitted_at) <= timestamp(current.updated_at)))) {
+                  skip('review-newer-than-pr-or-invalid'); continue;
+                }
+                counters.eligible++;
+                const body = `Closing stale PR after ${amount} days of inactivity.`;
+                core.info(`Commenting before closing PR #${number}`);
+                const result = await rest.issues.createComment({ ...repo, issue_number: number, body, request: request() });
+                requireSafe(result.status === 201, 'PR comment was not confirmed');
+                counters.comments++;
+                const posted = result.data;
+                const own = commentFingerprint(posted);
+                if (!own || before.has(posted.id) || posted.body !== body || posted.created_at !== posted.updated_at ||
+                    timestamp(posted.created_at) <= timestamp(current.updated_at)) {
+                  skip('comment-only-identity-unclear'); continue;
+                }
+                const afterReviews = await reviews(number);
+                if (afterReviews.size !== beforeReviews.size || [...beforeReviews].some(([reviewId, review]) =>
+                    !afterReviews.has(reviewId) || reviewFingerprint(review) !== reviewFingerprint(afterReviews.get(reviewId)))) {
+                  skip('comment-only-concurrent-review'); continue;
+                }
+                const after = await comments(number);
+                const unchanged = after.size === before.size + 1 && commentFingerprint(after.get(posted.id)) === own &&
+                  [...signatures].every(([commentId, signature]) => commentFingerprint(after.get(commentId)) === signature);
+                if (!unchanged) { skip('comment-only-concurrent-activity'); continue; }
+                const final = await getPull(number);
+                if (final?.number !== number || final.state !== 'open' || final.merged !== false ||
+                    final.updated_at !== posted.updated_at || fingerprint(final) !== identity) {
+                  skip('comment-only-pr-state-or-activity-changed'); continue;
+                }
+                // Catch a comment arriving after the final history scan in the bot's UTC second.
+                if (final.comments !== after.size) { skip('comment-only-pr-count-changed-or-unclear'); continue; }
+                counters.attempted++;
+                const closed = await rest.pulls.update({ ...repo, pull_number: number, state: 'closed', request: request() });
+                requireSafe(closed.status === 200 && closed.data?.number === number && closed.data.state === 'closed',
+                  'PR closure was not confirmed');
+                counters.accepted++;
+              }
+            } catch (error) {
+              counters.failed++;
+              // Octokit errors may include request headers and untrusted response bodies.
+              const reason = error instanceof CleanupError ? error.message :
+                id(error?.status) ? `REST status ${error.status}` : 'REST request or script failed';
+              core.setFailed(reason);
+            } finally {
+              core.info(Object.entries(counters).map(([key, value]) => `${key}=${value}`).join(' ') +
+                ` skipped=${JSON.stringify(skipped)}`);
+              if ((counters.comments ?? 0) > counters.accepted) {
+                core.warning(`PR comment-only or unconfirmed-close outcomes: ${counters.comments - counters.accepted}`);
+              }
+            }
+
+  deployments-waiting-approval:
+    name: Cleanup Deployments Waiting for Approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ vars.CLEANUP_STALE_DEPLOYMENTS_WAITING_APPROVAL != 'false' }}
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          WORKFLOW_APPROVAL_LIMIT: ${{ vars.WORKFLOW_APPROVAL_LIMIT_HOURS != '' && vars.WORKFLOW_APPROVAL_LIMIT_HOURS || '24' }}
+        with:
+          github-token: ${{ secrets.BOT_TOKEN }}
+          retries: 0
+          debug: false
+          script: |
+            // Opt-out sweep across all repository workflows, regardless of caller/name.
+            // Require a genuinely review-gated environment; timers alone don't qualify.
+            // updated_at is a UTC inactivity proxy, not the exact start of approval.
+            // Recheck reviewers and run attempt/clock immediately before ordinary cancellation.
+            // Read/cancel isn't atomic; no retries or force. A 202 only accepts the request.
+            const { rest } = github;
+            const repo = context.repo;
+            const counters = { scanned: 0, eligible: 0, attempted: 0, accepted: 0, failed: 0 };
+            const skipped = Object.create(null);
+            const skip = (reason) => { skipped[reason] = (skipped[reason] ?? 0) + 1; };
+            class CleanupError extends Error {}
+            const requireSafe = (condition, reason) => { if (!condition) throw new CleanupError(reason); };
+            const id = (value) => Number.isSafeInteger(value) && value > 0;
+            const request = () => ({ signal: AbortSignal.timeout(15_000) });
+            const now = Date.now();
+            const timestamp = (value) => {
+              // Reject local/ambiguous or normalized-invalid dates; GitHub supplies UTC.
+              const match = typeof value === 'string' && /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,3}))?Z$/.exec(value);
+              if (!match || match[0] !== value) return NaN;
+              const time = Date.parse(value);
+              const canonical = `${match[1]}.${(match[2] ?? '').padEnd(3, '0')}Z`;
+              return Number.isFinite(time) && new Date(time).toISOString() === canonical ? time : NaN;
+            };
+
+            async function waitingRuns() {
+              const runs = new Map();
+              let total;
+              // This filtered Actions search can silently truncate at 1,000.
+              // Refuse at the ceiling even when the API advertises no next page.
+              for await (const { data, headers, url } of github.paginate.iterator(rest.actions.listWorkflowRunsForRepo,
+                { ...repo, status: 'waiting', per_page: 100 })) {
+                const count = data?.total_count; // Octokit preserves this on the normalized array.
+                requireSafe(url && Number.isSafeInteger(count) && count >= 0 && count < 1_000, 'Invalid or capped waiting-run count');
+                total ??= count;
+                requireSafe(count === total && Array.isArray(data) && !data.incomplete_results &&
+                  data.length === Math.min(100, total - runs.size),
+                  'Changed or incomplete waiting-run pages');
+                for (const run of data) {
+                  requireSafe(id(run?.id) && !runs.has(run.id), 'Invalid or overlapping run identity');
+                  runs.set(run.id, run);
+                }
+                requireSafe(/;\s*rel="next"/.test(headers.link ?? '') === (runs.size < total), 'Incomplete waiting-run pagination');
+              }
+              requireSafe(runs.size === total, 'Incomplete waiting-run pagination');
+              return runs;
+            }
+
+            async function pendingReviews(run_id) {
+              const { data } = await rest.actions.getPendingDeploymentsForRun({ ...repo, run_id, request: request() });
+              requireSafe(Array.isArray(data), 'Malformed pending deployment response');
+              const environments = new Map();
+              for (const item of data) {
+                const environment = item?.environment?.id;
+                requireSafe(id(environment) && !environments.has(environment) && Array.isArray(item.reviewers),
+                  'Invalid pending environment or reviewer data');
+                const reviewers = item.reviewers.map(({ type, reviewer }) => {
+                  requireSafe((type === 'User' || type === 'Team') && id(reviewer?.id), 'Unknown required reviewer');
+                  return `${type}:${reviewer.id}`;
+                });
+                environments.set(environment, reviewers.sort().join(','));
+              }
+              return environments;
+            }
+            async function reviewedEnvironments(run_id) {
+              const { data, headers } = await rest.actions.getReviewsForRun({ ...repo, run_id, request: request() });
+              requireSafe(Array.isArray(data) && !headers.link, 'Incomplete workflow review history');
+              const environments = new Set();
+              for (const review of data) {
+                requireSafe(['approved', 'rejected', 'pending'].includes(review?.state) && Array.isArray(review.environments),
+                  'Unclear workflow review history');
+                for (const environment of review.environments) {
+                  requireSafe(id(environment?.id), 'Unclear reviewed environment identity');
+                  // Pending review comments aren't terminal decisions; they never clear one.
+                  if (review.state !== 'pending') environments.add(environment.id);
+                }
+              }
+              return environments;
+            }
+
+            try {
+              const raw = process.env.WORKFLOW_APPROVAL_LIMIT;
+              const amount = Number(raw);
+              const limit = amount * 3_600_000;
+              requireSafe(!/\D/.test(raw) && id(amount) && Number.isSafeInteger(limit), 'Invalid cleanup threshold');
+              const stale = (value) => now - timestamp(value) > limit;
+              const runs = await waitingRuns();
+              counters.scanned = runs.size;
+              for (const [run_id, initial] of runs) {
+                if (initial.status !== 'waiting' || !id(initial.run_attempt) || !stale(initial.updated_at)) {
+                  skip('not-waiting-recent-or-invalid'); continue;
+                }
+                const pending = await pendingReviews(run_id);
+                if (![...pending.values()].some(Boolean)) { skip('no-required-reviewers'); continue; }
+                counters.eligible++;
+                const refreshed = await pendingReviews(run_id);
+                const unchanged = [...refreshed].filter(([environment, reviewers]) =>
+                  reviewers && pending.get(environment) === reviewers);
+                if (!unchanged.length) { skip('pending-review-changed'); continue; }
+                // Another protection rule can keep a reviewed environment pending.
+                // The run-wide history cannot tell which attempt the review applies to.
+                const reviewed = await reviewedEnvironments(run_id);
+                if (unchanged.every(([environment]) => reviewed.has(environment))) {
+                  const environments = unchanged.map(([environment]) => environment).join(', ');
+                  core.warning(`Skipping cancellation of waiting run ${run_id} attempt ${initial.run_attempt}: ` +
+                    `review history has no attempt information for environment IDs ${environments}; manual review required.`);
+                  skip('approval-history-attempt-ambiguous'); continue;
+                }
+                const { data: current } = await rest.actions.getWorkflowRun({ ...repo, run_id, request: request() });
+                if (current?.id !== run_id || current.status !== 'waiting' || current.run_attempt !== initial.run_attempt ||
+                    current.updated_at !== initial.updated_at || !stale(current.updated_at)) {
+                  skip('run-state-attempt-or-clock-changed'); continue;
+                }
+                core.info(`Requesting cancellation of waiting run ${run_id}`);
+                counters.attempted++;
+                const result = await rest.actions.cancelWorkflowRun({ ...repo, run_id, request: request() });
+                requireSafe(result.status === 202, 'Cancellation request was not accepted');
+                counters.accepted++;
+              }
+            } catch (error) {
+              counters.failed++;
+              // Octokit errors may include request headers and untrusted response bodies.
+              const reason = error instanceof CleanupError ? error.message :
+                id(error?.status) ? `REST status ${error.status}` : 'REST request or script failed';
+              core.setFailed(reason);
+            } finally {
+              core.info(Object.entries(counters).map(([key, value]) => `${key}=${value}`).join(' ') +
+                ` skipped=${JSON.stringify(skipped)}`);
+            }
