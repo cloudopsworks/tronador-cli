@@ -1,4 +1,14 @@
+##
+# (c) 2021-2026
+#     Cloud Ops Works LLC - https://cloudops.works/
+#     Find us on:
+#       GitHub: https://github.com/cloudopsworks
+#       WebSite: https://cloudops.works
+#     Distributed Under Apache v2.0 License
+#
+
 environment: prod
+# AWS API Gateway APIs. Match each name/version in apis-global.yaml when deploying on AWS.
 apigw_definitions:
   - name: test
     version: v2
@@ -8,68 +18,104 @@ apigw_definitions:
     stage_variables: # comment out if not needed
       - name: api_variable
         value: api_value
+
+# Azure APIM catalog (opt-in). For a new catalog, remove one leading "# " from
+# every nonblank example line below, then set the existing APIM service. Keep this
+# example commented for AWS and for existing Azure singleton deployments.
+# azure_apim:
+#   - name: test
+#     version: v2
+#     file_name: azure/test # Azure spec stem under the shared api_files_dir.
+#     path: test-apis/api/2.0 # Optional Azure route; defaults to name/version.
+#     display_name: Test API v2
+#   # Optional second API. Also enable status/v1 in apis-global.yaml.
+#   # - name: status
+#   #   version: v1
+#   #   file_name: azure/status
+
+# azure:
+#   # Existing APIM service managed by the platform's Terragrunt project.
+#   resource_group: example-apim-prod-rg
+#   api_management_name: example-apim-prod
+
+#   # Optional defaults for every azure_apim entry in this environment.
+#   # service_url: https://backend.example.com # Backend URL.
+#   # subscription_required: true # An API entry can override this with false.
+#   # Checks existence only; does not link products. An API can override with [].
+#   # required_product_ids: [existing-product-id]
+#   # The default policy is applied to each API individually, never to the APIM service.
+#   # policy_xml: |-
+#   #   <policies><inbound><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>
+
 aws:
   stage: production
   stage_only: false
-  #http_api: true # uncomment if using HTTP APIs
-  #endpoint_type: REGIONAL
-  #vpc_endpoint_ids:
+  rest_vpc_link_name: test-link # use this for REST APIs
+  # http_api: true # uncomment if using HTTP APIs
+  # endpoint_type: REGIONAL
+  # vpc_endpoint_ids:
   # - vpce-1234567890abcdef0
   # - vpce-1234567890abcdef1
-  #disable_execute_api_endpoint: false
-  #minimum_compression_size: null
-  #xray_enabled: true
-  #cache_cluster_enabled: true
-  #cache_cluster_size: 0.5
-  #vpc_link_name: test-link # DEPRECATED
-  rest_vpc_link_name: test-link # use this for REST APIs
-  #http_vpc_link:
+  # disable_execute_api_endpoint: false
+  # minimum_compression_size: null
+  # xray_enabled: true
+  # cache_cluster_enabled: true
+  # cache_cluster_size: 0.5
+  # vpc_link_name: test-link-dev # DEPRECATED
+  # rest_vpc_link_name: test-link # Also enable with the same rest_vpc_link.name for module v6.2.1 lookup.
+  # rest_vpc_link: # (Optional) use this for REST APIs
+  #   name: test-link
+  #   server_name: test-api.dev.sample.com
+  #   use_variables: false  # (Optional) use stage variables for the VPC link and target ARN. Defaults to true.
+  # http_vpc_link:
   #  id: VPC_LINK_ID # use this for HTTP APIs
   #  server_name: test.cloudopsworks.co
+  #  use_variables: false  # (Optional) use stage variables for the VPC link and target ARN. Defaults to true.
   #  type: lb | cloudmap
   #  lb:
   #    name: test-elb
   #    listener_port: 80
-  #fail_on_warnings: false # uncomment to disable fail on warnings
-  #log_location: /aws/apigateway
-  #log_retention_days: 30
-  #waf:   # Available only for REST APIs
-  #  enabled: true | false # Defaults to false
-  #  name: waf-name        # required if id is not specified
-  #  arn: waf-id arn
-  #  scope: REGIONAL | CLOUDFRONT # defaults to REGIONAL
-  #settings:
-  #  metrics_enabled: true | false
-  #  logging_level: OFF | ERROR | INFO
-  #  data_trace_enabled: true | false
-  #  throttling_burst_limit: -1 | 10000
-  #  throttling_rate_limit: -1 | 5000
-  #  caching_enabled: true | false
-  #  cache_ttl_in_seconds: 300
-  #  cache_data_encrypted: true | false
-  #  require_authorization_for_cache_control: true | false
-  #  unauthorized_cache_control_header_strategy: FAIL_WITH_403 | SUCCEED_WITH_RESPONSE_HEADER | SUCCEED_WITHOUT_RESPONSE_HEADER
+  # fail_on_warnings: false # uncomment to disable fail on warnings
+  # log_location: /aws/apigateway
+  # log_retention_days: 30
+  # waf:   # Available only for REST APIs
+  #   enabled: true | false # Defaults to false
+  #   name: waf-name        # required if id is not specified
+  #   arn: waf-id arn
+  #   scope: REGIONAL | CLOUDFRONT # defaults to REGIONAL
+  # settings:
+  #   metrics_enabled: true | false
+  #   logging_level: OFF | ERROR | INFO
+  #   data_trace_enabled: true | false
+  #   throttling_burst_limit: -1 | 10000
+  #   throttling_rate_limit: -1 | 5000
+  #   caching_enabled: true | false
+  #   cache_ttl_in_seconds: 300
+  #   cache_data_encrypted: true | false
+  #   require_authorization_for_cache_control: true | false
+  #   unauthorized_cache_control_header_strategy: FAIL_WITH_403 | SUCCEED_WITH_RESPONSE_HEADER | SUCCEED_WITHOUT_RESPONSE_HEADER
   publish_bucket:
     enabled: false
     name: test-apigw-backup
     prefix_path: test
   #custom_parameters: # This enables to use custom ${} parameters within the API definition files
   #  - name: url
-  #    value: test-api.dev.sample.com
-  stage_variables: # comment out if not needed or lambda function does not require stage variables
-    - name: url
+  #    value: test-api.sample.com
+  stage_variables:     # comment out if not needed or lambda function does not require stage variables
+    - name: url                       # (sample) not required anymore for rest_vpc_link
       value: test-api.sample.com
-  #lambda_options: # Available for HTTP APIs only
-  #  format_version: "1.0" # Optional, defaults to "2.0"
-  #  responses: # (Optional)
-  #    default:
-  #      statusCode: "200"
-  #  pass_through_behavior: when_no_match | when_no_templates | never # defaults to when_no_match
-  #  timeout_millis: 30000
-  #  content_handling: CONVERT_TO_TEXT | CONVERT_TO_BINARY # defaults to CONVERT_TO_TEXT
+  # lambda_options: # Available for HTTP APIs only
+  #   format_version: "1.0" # Optional, defaults to "2.0"
+  #   responses: # (Optional)
+  #     default:
+  #       statusCode: "200"
+  #   pass_through_behavior: when_no_match | when_no_templates | never # defaults to when_no_match
+  #   timeout_millis: 30000
+  #   content_handling: CONVERT_TO_TEXT | CONVERT_TO_BINARY # defaults to CONVERT_TO_TEXT
   authorizers:
-    - name: Lambda-Auth
+    - name: Lambda-Auth                  # (Required) Authorizer name
       authtype: lambda
       lambda:
         function: lambda-auth-prod
         exec_role: lambda-auth-prod-lambda-exec-role
+tags: {}

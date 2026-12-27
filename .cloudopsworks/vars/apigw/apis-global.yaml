@@ -1,4 +1,6 @@
-provider: aws
+# API inventory for both AWS API Gateway and Azure API Management.
+# The application cloud in ../inputs-global.yaml selects the deployment provider.
+provider: aws # Legacy setting; not a second provider selector.
 apis:
   - name: test
     version: v2

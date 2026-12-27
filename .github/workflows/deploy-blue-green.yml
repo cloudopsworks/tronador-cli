@@ -110,6 +110,12 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.azure_service_id }}
       ARM_CLIENT_SECRET: ${{ secrets.azure_service_secret }}
     steps:
+      - name: Report unsupported blue/green provider
+        if: ${{ (inputs.cloud == 'AZURE' || inputs.cloud == 'DIGITALOCEAN') }}
+        uses: actions/github-script@v9
+        with:
+          script: core.setFailed('Azure and DigitalOcean blue/green deployments are not supported.')
+
       - name: Checkout w/Blueprint
         uses: cloudopsworks/blueprints/cd/checkout@v5.10
         with:
@@ -140,25 +146,6 @@ jobs:
           observability_enabled: ${{ inputs.observability_enabled }}
           observability_agent: ${{ inputs.observability_agent }}
 
-      - name: Deploy Azure
-        if: ${{ inputs.cloud == 'AZURE' }}
-        uses: ./bp/cd/deploy/app/azure
-        with:
-          qualifier: 'green'
-          cloud_type: ${{ inputs.cloud_type }}
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.azure_service_id }}
-          azure_service_secret: ${{ secrets.azure_service_secret }}
-          azure_rg: ${{ steps.config.outputs.build_azure_rg != '' && steps.config.outputs.build_azure_rg || inputs.default_azure_rg }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
-          release_name: ${{ steps.config.outputs.release_name }}
-          release_version: ${{ inputs.semver }}
-          project_key: ${{ steps.config.outputs.project_key }}
-          deployment_name: ${{ inputs.deployment_name }}
-          environment: ${{ steps.config.outputs.environment }}
-          observability_enabled: ${{ inputs.observability_enabled }}
-          observability_agent: ${{ inputs.observability_agent }}
-
       - name: Deploy GCP
         if: ${{ inputs.cloud == 'GCP' }}
         uses: ./bp/cd/deploy/app/gcp
@@ -180,6 +167,7 @@ jobs:
           observability_agent: ${{ inputs.observability_agent }}
 
   deploy-blue:
+    if: (inputs.cloud != 'AZURE' && inputs.cloud != 'DIGITALOCEAN')
     needs:
       - deploy-green
     name: 'Deploy Blue Environment - Branch: ${{ github.ref_name }} - Env: ${{ inputs.deployment_name }}'
@@ -222,25 +210,6 @@ jobs:
           observability_enabled: ${{ inputs.observability_enabled }}
           observability_agent: ${{ inputs.observability_agent }}
 
-      - name: Deploy Azure
-        if: ${{ inputs.cloud == 'AZURE' }}
-        uses: ./bp/cd/deploy/app/azure
-        with:
-          qualifier: 'blue'
-          cloud_type: ${{ inputs.cloud_type }}
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.azure_service_id }}
-          azure_service_secret: ${{ secrets.azure_service_secret }}
-          azure_rg: ${{ steps.config.outputs.build_azure_rg != '' && steps.config.outputs.build_azure_rg || inputs.default_azure_rg }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
-          release_name: ${{ steps.config.outputs.release_name }}
-          release_version: ${{ inputs.semver }}
-          project_key: ${{ steps.config.outputs.project_key }}
-          deployment_name: ${{ inputs.deployment_name }}
-          environment: ${{ steps.config.outputs.environment }}
-          observability_enabled: ${{ inputs.observability_enabled }}
-          observability_agent: ${{ inputs.observability_agent }}
-
       - name: Deploy GCP
         if: ${{ inputs.cloud == 'GCP' }}
         uses: ./bp/cd/deploy/app/gcp
@@ -267,7 +236,7 @@ jobs:
       - deploy-blue
     name: 'Deploy APIS into environment - Branch: ${{ github.ref_name }} - Env: ${{ inputs.deployment_name }}'
     runs-on: ${{ inputs.runner_set }}
-    if: ${{ inputs.apis_enabled }}
+    if: (inputs.cloud != 'AZURE' && inputs.cloud != 'DIGITALOCEAN') && (inputs.apis_enabled)
     environment: ${{ inputs.deployment_name }}
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.aws_access_key_id }}
@@ -303,21 +272,6 @@ jobs:
           deployment_name: ${{ inputs.deployment_name }}
           environment: ${{ steps.config.outputs.environment }}
 
-      - name: Deploy API Azure
-        if: ${{ inputs.cloud == 'AZURE' }}
-        uses: ./bp/cd/deploy/api/azure
-        with:
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.azure_service_id }}
-          azure_service_secret: ${{ secrets.azure_service_secret }}
-          azure_rg: ${{ steps.config.outputs.build_azure_rg != '' && steps.config.outputs.build_azure_rg || inputs.default_azure_rg }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
-          release_name: ${{ steps.config.outputs.release_name }}
-          release_version: ${{ inputs.semver }}
-          project_key: ${{ steps.config.outputs.project_key }}
-          deployment_name: ${{ inputs.deployment_name }}
-          environment: ${{ steps.config.outputs.environment }}
-
       - name: Deploy API GoogleCloud
         if: ${{ inputs.cloud == 'GCP' }}
         uses: ./bp/cd/deploy/api/gcp
@@ -335,6 +289,7 @@ jobs:
           environment: ${{ steps.config.outputs.environment }}
 
   destroy-green:
+    if: (inputs.cloud != 'AZURE' && inputs.cloud != 'DIGITALOCEAN')
     needs:
       - deploy-blue
     name: 'Destroy Green environment - Branch: ${{ github.ref_name }} - Env: ${{ inputs.deployment_name }}'
@@ -376,27 +331,9 @@ jobs:
           deployment_name: ${{ inputs.deployment_name }}
           environment: ${{ steps.config.outputs.environment }}
 
-      - name: Destroy Azure
-        if: ${{ inputs.cloud == 'AZURE' }}
-        uses: ./bp/cd/deploy/app/azure
-        with:
-          destroy: true
-          qualifier: 'green'
-          cloud_type: ${{ inputs.cloud_type }}
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.azure_service_id }}
-          azure_service_secret: ${{ secrets.azure_service_secret }}
-          azure_rg: ${{ steps.config.outputs.build_azure_rg != '' && steps.config.outputs.build_azure_rg || inputs.default_azure_rg }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
-          release_name: ${{ steps.config.outputs.release_name }}
-          release_version: ${{ inputs.semver }}
-          project_key: ${{ steps.config.outputs.project_key }}
-          deployment_name: ${{ inputs.deployment_name }}
-          environment: ${{ steps.config.outputs.environment }}
-
       - name: Destroy GCP
         if: ${{ inputs.cloud == 'GCP' }}
-        uses: ./bp/cd/deploy/app/azure
+        uses: ./bp/cd/deploy/app/gcp
         with:
           destroy: true
           qualifier: 'green'

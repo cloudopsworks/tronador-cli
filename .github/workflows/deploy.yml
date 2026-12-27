@@ -10,6 +10,16 @@ name: Continuous deployment to target environment
 on:
   workflow_call:
     inputs:
+      native_azure:
+        description: 'Opt into protected Azure deployment with federated identity'
+        type: boolean
+        required: false
+        default: false
+      image:
+        description: Published Azure or DigitalOcean image at its immutable digest
+        required: false
+        type: string
+        default: ''
       deployment_name:
         description: 'Deployment Name'
         required: true
@@ -78,6 +88,24 @@ on:
         required: true
         type: string
     secrets:
+      KUBERNETES_SECRET_FILE_VARIABLES:
+        description: Optional protected JSON map for Kubernetes file templates
+        required: false
+      DIGITALOCEAN_TOKEN:
+        description: Protected environment DigitalOcean API token
+        required: false
+      DO_STATE_ACCESS_KEY_ID:
+        description: Dedicated DigitalOcean Spaces backend access key ID
+        required: false
+      DO_STATE_SECRET_ACCESS_KEY:
+        description: Dedicated DigitalOcean Spaces backend access secret
+        required: false
+      SPACES_ACCESS_KEY_ID:
+        description: Dedicated Spaces object deployment access key ID
+        required: false
+      SPACES_SECRET_ACCESS_KEY:
+        description: Dedicated Spaces object deployment access secret
+        required: false
       token:
         description: 'GitHub Token'
         required: true
@@ -103,22 +131,28 @@ jobs:
     runs-on: ${{ inputs.runner_set }}
     environment: ${{ inputs.deployment_name }}
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.aws_access_key_id }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.aws_secret_access_key }}
+      AWS_ACCESS_KEY_ID: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.aws_access_key_id || '' }}
+      AWS_SECRET_ACCESS_KEY: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.aws_secret_access_key || '' }}
       AWS_DEFAULT_REGION: ${{ inputs.default_aws_region }}
-      GOOGLE_CREDENTIALS: ${{ secrets.gcp_credentials }}
-      ARM_CLIENT_ID: ${{ secrets.azure_service_id }}
-      ARM_CLIENT_SECRET: ${{ secrets.azure_service_secret }}
+      GOOGLE_CREDENTIALS: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.gcp_credentials || '' }}
+      ARM_CLIENT_ID: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.azure_service_id || '' }}
+      ARM_CLIENT_SECRET: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.azure_service_secret || '' }}
     steps:
       - name: Checkout w/Blueprint
         uses: cloudopsworks/blueprints/cd/checkout@v5.10
         with:
           blueprint_ref: 'v5.10'
+          source_ref: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && github.sha || github.ref }}
 
       # Get Pipeline Config
       - name: Get Pipeline Config
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ inputs.native_azure }}
+          expected_cloud: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && inputs.cloud || '' }}
+          expected_cloud_type: ${{ inputs.cloud_type }}
+          expected_deployment_name: ${{ inputs.deployment_name }}
 
       - name: Deploy AWS
         if: ${{ inputs.cloud == 'AWS' }}
@@ -140,22 +174,45 @@ jobs:
           observability_agent: ${{ inputs.observability_agent }}
 
       - name: Deploy Azure
-        if: ${{ inputs.cloud == 'AZURE' }}
+        if: ${{ inputs.cloud == 'AZURE' && inputs.native_azure }}
         uses: ./bp/cd/deploy/app/azure
         with:
+          secret_file_variables: ${{ contains(fromJSON('["kubernetes","aks","doks","k8s"]'), inputs.cloud_type) && secrets.KUBERNETES_SECRET_FILE_VARIABLES || '{}' }}
           cloud_type: ${{ inputs.cloud_type }}
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.azure_service_id }}
-          azure_service_secret: ${{ secrets.azure_service_secret }}
-          azure_rg: ${{ steps.config.outputs.build_azure_rg != '' && steps.config.outputs.build_azure_rg || inputs.default_azure_rg }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
+          token: ${{ github.token }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF || inputs.terraform_state_conf }}
           release_name: ${{ steps.config.outputs.release_name }}
           release_version: ${{ inputs.semver }}
           project_key: ${{ steps.config.outputs.project_key }}
           deployment_name: ${{ inputs.deployment_name }}
           environment: ${{ steps.config.outputs.environment }}
-          observability_enabled: ${{ inputs.observability_enabled }}
-          observability_agent: ${{ inputs.observability_agent }}
+          image: ${{ inputs.image }}
+          artifacts_name: native_deployment_artifact
+          azure_service_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_rg: ${{ vars.AZURE_RESOURCE_GROUP || steps.config.outputs.deploy_azure_rg || inputs.default_azure_rg }}
+
+      - name: Deploy DigitalOcean
+        if: ${{ inputs.cloud == 'DIGITALOCEAN' }}
+        uses: ./bp/cd/deploy/app/digitalocean
+        with:
+          secret_file_variables: ${{ contains(fromJSON('["kubernetes","aks","doks","k8s"]'), inputs.cloud_type) && secrets.KUBERNETES_SECRET_FILE_VARIABLES || '{}' }}
+          cloud_type: ${{ inputs.cloud_type }}
+          token: ${{ github.token }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF || inputs.terraform_state_conf }}
+          release_name: ${{ steps.config.outputs.release_name }}
+          release_version: ${{ inputs.semver }}
+          project_key: ${{ steps.config.outputs.project_key }}
+          deployment_name: ${{ inputs.deployment_name }}
+          environment: ${{ steps.config.outputs.environment }}
+          image: ${{ inputs.image }}
+          artifacts_name: native_deployment_artifact
+          digitalocean_token: ${{ secrets.DIGITALOCEAN_TOKEN }}
+          spaces_access_key_id: ${{ secrets.SPACES_ACCESS_KEY_ID }}
+          spaces_secret_access_key: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
+          state_access_key_id: ${{ secrets.DO_STATE_ACCESS_KEY_ID }}
+          state_secret_access_key: ${{ secrets.DO_STATE_SECRET_ACCESS_KEY }}
 
       - name: Deploy GCP
         if: ${{ inputs.cloud == 'GCP' }}
@@ -184,22 +241,28 @@ jobs:
     if: ${{ inputs.apis_enabled }}
     environment: ${{ inputs.deployment_name }}
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.aws_access_key_id }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.aws_secret_access_key }}
+      AWS_ACCESS_KEY_ID: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.aws_access_key_id || '' }}
+      AWS_SECRET_ACCESS_KEY: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.aws_secret_access_key || '' }}
       AWS_DEFAULT_REGION: ${{ inputs.default_aws_region }}
-      GOOGLE_CREDENTIALS: ${{ secrets.gcp_credentials }}
-      ARM_CLIENT_ID: ${{ secrets.azure_service_id }}
-      ARM_CLIENT_SECRET: ${{ secrets.azure_service_secret }}
+      GOOGLE_CREDENTIALS: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.gcp_credentials || '' }}
+      ARM_CLIENT_ID: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.azure_service_id || '' }}
+      ARM_CLIENT_SECRET: ${{ !(inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && secrets.azure_service_secret || '' }}
     steps:
       - name: Checkout w/Blueprint
         uses: cloudopsworks/blueprints/cd/checkout@v5.10
         with:
           blueprint_ref: 'v5.10'
+          source_ref: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && github.sha || github.ref }}
 
       # Get Pipeline Config
       - name: Get Pipeline Config
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ inputs.native_azure }}
+          expected_cloud: ${{ (inputs.cloud == 'DIGITALOCEAN' || (inputs.cloud == 'AZURE' && inputs.native_azure)) && inputs.cloud || '' }}
+          expected_cloud_type: ${{ inputs.cloud_type }}
+          expected_deployment_name: ${{ inputs.deployment_name }}
 
       - name: Deploy API AWS
         if: ${{ inputs.cloud == 'AWS' }}
@@ -218,19 +281,20 @@ jobs:
           environment: ${{ steps.config.outputs.environment }}
 
       - name: Deploy API Azure
-        if: ${{ inputs.cloud == 'AZURE' }}
+        if: ${{ inputs.cloud == 'AZURE' && inputs.native_azure }}
         uses: ./bp/cd/deploy/api/azure
         with:
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.azure_service_id }}
-          azure_service_secret: ${{ secrets.azure_service_secret }}
-          azure_rg: ${{ steps.config.outputs.build_azure_rg != '' && steps.config.outputs.build_azure_rg || inputs.default_azure_rg }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
+          token: ${{ github.token }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF || inputs.terraform_state_conf }}
           release_name: ${{ steps.config.outputs.release_name }}
           release_version: ${{ inputs.semver }}
           project_key: ${{ steps.config.outputs.project_key }}
           deployment_name: ${{ inputs.deployment_name }}
           environment: ${{ steps.config.outputs.environment }}
+          azure_service_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_rg: ${{ vars.AZURE_RESOURCE_GROUP || steps.config.outputs.deploy_azure_rg || inputs.default_azure_rg }}
 
       - name: Deploy API GoogleCloud
         if: ${{ inputs.cloud == 'GCP' }}

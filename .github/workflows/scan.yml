@@ -98,6 +98,8 @@ jobs:
       - name: Pipeline Configuration
         id: config
         uses: ./bp/ci/scan/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
 
   scan-semgrep:
     name: Scan Code with semgrep

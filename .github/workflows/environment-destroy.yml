@@ -48,6 +48,7 @@ jobs:
       runner_set: ${{ steps.config.outputs.runner_set }}
       cloud: ${{ steps.config.outputs.cloud }}
       cloud_type: ${{ steps.config.outputs.cloud_type }}
+      apis_enabled: ${{ steps.config.outputs.apis_enabled }}
       aws_region: ${{ steps.config.outputs.aws_region }}
       deploy_aws_sts_role_arn: ${{ steps.config.outputs.deploy_aws_sts_role_arn }}
       release_name: ${{ steps.config.outputs.release_name }}
@@ -63,12 +64,46 @@ jobs:
         uses: cloudopsworks/blueprints/cd/checkout@v5.10
         with:
           blueprint_ref: 'v5.10'
+          source_ref: ${{ github.sha }}
 
       - name: Pipeline Configuration
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+
+      - name: Validate maintenance target
+        if: ${{ (steps.config.outputs.cloud == 'DIGITALOCEAN' || (steps.config.outputs.cloud == 'AZURE' && vars.AZURE_NATIVE_DEPLOYMENTS == 'true')) }}
+        uses: actions/github-script@v9
+        env:
+          CLOUD: ${{ steps.config.outputs.cloud }}
+          CLOUD_TYPE: ${{ steps.config.outputs.cloud_type }}
+          APIS_ENABLED: ${{ steps.config.outputs.apis_enabled }}
+          DEPLOYMENT: ${{ steps.config.outputs.deployment_name }}
+          REQUESTED_DEPLOYMENT: ${{ inputs.destroyedDeploymentName }}
+          TARGET: ${{ inputs.target }}
+          QUALIFIER: ${{ inputs.qualifier }}
+        with:
+          script: |
+            const { CLOUD, CLOUD_TYPE, APIS_ENABLED, DEPLOYMENT, REQUESTED_DEPLOYMENT, TARGET, QUALIFIER } = process.env;
+            if (!DEPLOYMENT || REQUESTED_DEPLOYMENT !== DEPLOYMENT)
+              return core.setFailed('Select the deployment environment configured for this ref.');
+            if (!CLOUD_TYPE || CLOUD_TYPE === 'none')
+              return core.setFailed('No deployment target is configured.');
+            if (QUALIFIER)
+              return core.setFailed('Blue/green maintenance is not available on this provider.');
+            if (!['app', 'api', 'BOTH'].includes(TARGET))
+              return core.setFailed('Invalid maintenance target.');
+            if (TARGET === 'api' && CLOUD === 'DIGITALOCEAN')
+              return core.setFailed('DigitalOcean API gateway policies are unsupported.');
+            if (TARGET === 'api' && APIS_ENABLED !== 'true')
+              return core.setFailed('Azure API Management is not enabled for this deployment.');
 
   destroy-environment:
+    if: >-
+      !(needs.preload.outputs.cloud == 'DIGITALOCEAN' || (needs.preload.outputs.cloud == 'AZURE' &&
+      vars.AZURE_NATIVE_DEPLOYMENTS == 'true')) &&
+      needs.preload.outputs.cloud != 'AZURE'
     needs:
       - preload
     name: 'Destroy Environment - Branch: ${{ github.ref_name }} - Env: ${{ inputs.destroyedDeploymentName }}'
@@ -79,13 +114,14 @@ jobs:
         uses: cloudopsworks/blueprints/cd/checkout@v5.10
         with:
           blueprint_ref: 'v5.10'
+          source_ref: ${{ github.ref }}
 
       - name: Install runner tools
         uses: ./bp/ci/common/install/runner-tools
 
       - name: Move Apis
         uses: ./bp/cd/tasks/apis/copy
-        if: ${{ inputs.target == 'api' || inputs.target == 'BOTH' }}
+        if: ${{ (inputs.target == 'api' || inputs.target == 'BOTH') }}
         with:
           cloud: ${{ needs.preload.outputs.cloud }}
 
@@ -106,7 +142,6 @@ jobs:
           deployment_name: ${{ inputs.destroyedDeploymentName }}
           environment: ${{ needs.preload.outputs.environment }}
 
-
       - name: Destroy Application Deploy AWS
         if: ${{ needs.preload.outputs.cloud == 'AWS' && (inputs.target == 'app' || inputs.target == 'BOTH') }}
         uses: ./bp/cd/deploy/app/aws
@@ -126,40 +161,6 @@ jobs:
           deployment_name: ${{ inputs.destroyedDeploymentName }}
           environment: ${{ needs.preload.outputs.environment }}
 
-      - name: Destroy API Azure
-        if: ${{ needs.preload.outputs.cloud == 'AZURE' && (inputs.target == 'api' || inputs.target == 'BOTH') }}
-        uses: ./bp/cd/deploy/api/azure
-        with:
-          destroy: true
-          token: ${{ secrets.token }}
-          azure_service_id: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_ID }}
-          azure_service_secret: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_SECRET }}
-          azure_rg: ${{ needs.preload.outputs.deploy_azure_rg != '' && needs.preload.outputs.deploy_azure_rg || vars.DEPLOYMENT_AZURE_RESOURCE_GROUP }}
-          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
-          release_name: ${{ needs.preload.outputs.release_name }}
-          release_version: 'v1'
-          project_key: ${{ needs.preload.outputs.project_key }}
-          deployment_name: ${{ inputs.destroyedDeploymentName }}
-          environment: ${{ needs.preload.outputs.environment }}
-
-      - name: Destroy Application Deploy Azure
-        if: ${{ needs.preload.outputs.cloud == 'AZURE' && (inputs.target == 'app' || inputs.target == 'BOTH') }}
-        uses: ./bp/cd/deploy/app/azure
-        with:
-          destroy: true
-          qualifier: ${{ inputs.qualifier }}
-          cloud_type: ${{ needs.preload.outputs.cloud_type }}
-          token: ${{ secrets.BOT_TOKEN }}
-          azure_service_id: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_ID }}
-          azure_service_secret: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_SECRET }}
-          azure_rg: ${{ needs.preload.outputs.deploy_azure_rg != '' && needs.preload.outputs.deploy_azure_rg || vars.DEPLOYMENT_AZURE_RESOURCE_GROUP }}
-          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
-          release_name: ${{ needs.preload.outputs.release_name }}
-          release_version: 'v1'
-          project_key: ${{ needs.preload.outputs.project_key }}
-          deployment_name: ${{ inputs.destroyedDeploymentName }}
-          environment: ${{ needs.preload.outputs.environment }}
-
       - name: Destroy API GCP
         if: ${{ needs.preload.outputs.cloud == 'GCP' && (inputs.target == 'api' || inputs.target == 'BOTH') }}
         uses: ./bp/cd/deploy/api/gcp
@@ -168,7 +169,7 @@ jobs:
           qualifier: ${{ inputs.qualifier }}
           cloud_type: ${{ needs.preload.outputs.cloud_type }}
           token: ${{ secrets.BOT_TOKEN }}
-          gcp_credentials: ${{ secrets.DEPLOYMENT_GCP_CREDENTIALS }}
+          gcp_credentials: ${{ secrets.DEPLOY_GCP_CREDENTIALS }}
           gcp_impersonate_sa: ${{ needs.preload.outputs.deploy_gcp_impersonate_sa != '' && needs.preload.outputs.deploy_gcp_impersonate_sa || vars.DEPLOYMENT_GCP_IMPERSONATE_SA }}
           gcp_project: ${{ needs.preload.outputs.gcp_project != '' && needs.preload.outputs.gcp_project || vars.DEPLOYMENT_GCP_PROJECT }}
           gcp_region: ${{ needs.preload.outputs.gcp_region != '' && needs.preload.outputs.gcp_region || vars.DEPLOYMENT_GCP_REGION }}
@@ -187,10 +188,114 @@ jobs:
           qualifier: ${{ inputs.qualifier }}
           cloud_type: ${{ needs.preload.outputs.cloud_type }}
           token: ${{ secrets.BOT_TOKEN }}
-          gcp_credentials: ${{ secrets.DEPLOYMENT_GCP_CREDENTIALS }}
+          gcp_credentials: ${{ secrets.DEPLOY_GCP_CREDENTIALS }}
           gcp_impersonate_sa: ${{ needs.preload.outputs.deploy_gcp_impersonate_sa != '' && needs.preload.outputs.deploy_gcp_impersonate_sa || vars.DEPLOYMENT_GCP_IMPERSONATE_SA }}
           gcp_project: ${{ needs.preload.outputs.gcp_project != '' && needs.preload.outputs.gcp_project || vars.DEPLOYMENT_GCP_PROJECT }}
           gcp_region: ${{ needs.preload.outputs.gcp_region != '' && needs.preload.outputs.gcp_region || vars.DEPLOYMENT_GCP_REGION }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
+          release_name: ${{ needs.preload.outputs.release_name }}
+          release_version: 'v1'
+          project_key: ${{ needs.preload.outputs.project_key }}
+          deployment_name: ${{ inputs.destroyedDeploymentName }}
+          environment: ${{ needs.preload.outputs.environment }}
+
+  destroy-environment-native:
+    if: >-
+      needs.preload.outputs.cloud == 'AZURE' &&
+      vars.AZURE_NATIVE_DEPLOYMENTS == 'true'
+    needs:
+      - preload
+    name: 'Native Destroy Environment - Env: ${{ inputs.destroyedDeploymentName }}'
+    runs-on: ${{ needs.preload.outputs.runner_set }}
+    environment: ${{ inputs.destroyedDeploymentName }}
+    permissions:
+      actions: write
+      contents: write
+      issues: write
+      packages: write
+      statuses: write
+      id-token: write
+    steps:
+      - name: Checkout w/Blueprint
+        uses: cloudopsworks/blueprints/cd/checkout@v5.10
+        with:
+          blueprint_ref: 'v5.10'
+          source_ref: ${{ github.sha }}
+
+      - name: Install runner tools
+        uses: ./bp/ci/common/install/runner-tools
+
+      - name: Destroy API Azure
+        if: ${{ needs.preload.outputs.cloud == 'AZURE' && needs.preload.outputs.apis_enabled == 'true' && (inputs.target == 'api' || inputs.target == 'BOTH') }}
+        uses: ./bp/cd/deploy/api/azure
+        with:
+          destroy: true
+          token: ${{ github.token }}
+          azure_service_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_rg: ${{ vars.AZURE_RESOURCE_GROUP }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
+          release_name: ${{ needs.preload.outputs.release_name }}
+          release_version: 'v1'
+          project_key: ${{ needs.preload.outputs.project_key }}
+          deployment_name: ${{ inputs.destroyedDeploymentName }}
+          environment: ${{ needs.preload.outputs.environment }}
+
+      - name: Destroy Application Deploy Azure
+        if: ${{ needs.preload.outputs.cloud == 'AZURE' && (inputs.target == 'app' || inputs.target == 'BOTH') }}
+        uses: ./bp/cd/deploy/app/azure
+        with:
+          destroy: true
+          cloud_type: ${{ needs.preload.outputs.cloud_type }}
+          token: ${{ github.token }}
+          azure_service_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_rg: ${{ vars.AZURE_RESOURCE_GROUP }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
+          release_name: ${{ needs.preload.outputs.release_name }}
+          release_version: 'v1'
+          project_key: ${{ needs.preload.outputs.project_key }}
+          deployment_name: ${{ inputs.destroyedDeploymentName }}
+          environment: ${{ needs.preload.outputs.environment }}
+
+  destroy-environment-native-digitalocean:
+    if: >-
+      needs.preload.outputs.cloud == 'DIGITALOCEAN'
+    needs:
+      - preload
+    name: 'DigitalOcean Destroy Environment - Env: ${{ inputs.destroyedDeploymentName }}'
+    runs-on: ${{ needs.preload.outputs.runner_set }}
+    environment: ${{ inputs.destroyedDeploymentName }}
+    permissions:
+      actions: write
+      contents: write
+      issues: write
+      packages: write
+      statuses: write
+    steps:
+      - name: Checkout w/Blueprint
+        uses: cloudopsworks/blueprints/cd/checkout@v5.10
+        with:
+          blueprint_ref: 'v5.10'
+          source_ref: ${{ github.sha }}
+
+      - name: Install runner tools
+        uses: ./bp/ci/common/install/runner-tools
+
+      - name: Destroy Application Deploy DigitalOcean
+        if: ${{ needs.preload.outputs.cloud == 'DIGITALOCEAN' && (inputs.target == 'app' || inputs.target == 'BOTH') }}
+        uses: ./bp/cd/deploy/app/digitalocean
+        with:
+          destroy: true
+          cloud_type: ${{ needs.preload.outputs.cloud_type }}
+          token: ${{ github.token }}
+          state_access_key_id: ${{ secrets.DO_STATE_ACCESS_KEY_ID }}
+          state_secret_access_key: ${{ secrets.DO_STATE_SECRET_ACCESS_KEY }}
+          digitalocean_token: ${{ secrets.DIGITALOCEAN_TOKEN }}
+          spaces_access_key_id: ${{ secrets.SPACES_ACCESS_KEY_ID }}
+          spaces_secret_access_key: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
           terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
           release_name: ${{ needs.preload.outputs.release_name }}
           release_version: 'v1'

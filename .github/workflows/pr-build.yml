@@ -47,6 +47,8 @@ jobs:
       - name: Pipeline Configuration
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
 
       - name: Check Pull Requests
         uses: ./bp/cd/tasks/repo/checkpr
@@ -61,9 +63,18 @@ jobs:
       (! startsWith(github.head_ref,'support/')) &&
       (! startsWith(github.head_ref,'master'))
     outputs:
+      native_preview_cloud: ${{ steps.preview-provider.outputs.cloud }}
+      native_preview_enabled: ${{ steps.preview-config.outputs.deployment_name != '' && steps.preview-config.outputs.cloud_type != 'none' && steps.preview-config.outputs.has_preview == 'true' && steps.preview-config.outputs.deployment_enabled == 'true' && steps.preview-config.outputs.is_library != 'true' }}
+      native_preview_runner: ${{ steps.preview-config.outputs.runner_set || vars.PREVIEW_RUNNER_SET || 'ubuntu-latest' }}
+      # Native publication reads only protected base values. Never fill a missing base field from the PR head.
+      registry_deployment_name: ${{ steps.preview-config.outputs.deployment_name || (steps.preview-provider.outputs.cloud == '' && steps.config.outputs.deployment_name) || '' }}
+      registry_cloud_type: ${{ steps.preview-config.outputs.cloud_type || (steps.preview-provider.outputs.cloud == '' && steps.config.outputs.cloud_type) || '' }}
+      registry_project_key: ${{ steps.preview-config.outputs.project_key || (steps.preview-provider.outputs.cloud == '' && steps.config.outputs.project_key) || '' }}
+      registry_project_owner: ${{ steps.preview-config.outputs.project_owner || (steps.preview-provider.outputs.cloud == '' && steps.config.outputs.project_owner) || '' }}
       is_release: ${{ steps.config.outputs.is_release }}
       is_pre_release: ${{ steps.config.outputs.is_pre_release }}
       semver: ${{ steps.build.outputs.semver }}
+      native_cloud: ${{ (steps.config.outputs.cloud == 'DIGITALOCEAN' || (steps.config.outputs.cloud == 'AZURE' && vars.AZURE_NATIVE_DEPLOYMENTS == 'true')) && steps.config.outputs.cloud || '' }}
       deployment_name: ${{ steps.config.outputs.deployment_name }}
       blue_green_enabled: ${{ steps.config.outputs.blue_green_enabled }}
       target_cloud: ${{ steps.config.outputs.target_cloud }}
@@ -88,6 +99,40 @@ jobs:
       - name: Pipeline Configuration
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+
+      # Native preview routing uses trusted base settings, not PR-head inputs.
+      - name: Check out preview base configuration
+        if: github.event.pull_request.base.repo.full_name == github.repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: preview-source
+          persist-credentials: false
+
+      - name: Select native preview provider
+        id: preview-provider
+        uses: actions/github-script@v9
+        env:
+          AZURE_NATIVE_DEPLOYMENTS: ${{ vars.AZURE_NATIVE_DEPLOYMENTS }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const file = 'preview-source/.cloudopsworks/vars/inputs-global.yaml';
+            if (!fs.existsSync(file)) return;
+            const { stdout } = await exec.getExecOutput('yq', ['-r', '.cloud // ""', file], { silent: true });
+            const cloud = stdout.trim().toUpperCase();
+            if (cloud === 'DIGITALOCEAN' || (cloud === 'AZURE' && process.env.AZURE_NATIVE_DEPLOYMENTS === 'true'))
+              core.setOutput('cloud', cloud);
+
+      - name: Read native preview configuration
+        if: steps.preview-provider.outputs.cloud != '' && github.event.pull_request.head.repo.full_name == github.repository
+        id: preview-config
+        uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+          source_path: preview-source
 
       - name: Build GoLang
         id: build
@@ -107,7 +152,9 @@ jobs:
         uses: ./bp/ci/go/artifacts
 
       - name: Build & Save Container
-        if: steps.config.outputs.container_enabled == 'true'
+        if: |
+          (steps.preview-provider.outputs.cloud != '' && steps.preview-config.outputs.has_preview == 'true' && steps.config.outputs.is_library != 'true') ||
+          (steps.preview-provider.outputs.cloud == '' && steps.config.outputs.container_enabled == 'true')
         uses: ./bp/ci/go/container
         with:
           semver: ${{ steps.build.outputs.semver }}
@@ -118,52 +165,67 @@ jobs:
           environment: ${{ steps.config.outputs.environment }}
           package_name: ${{ steps.build.outputs.package_name }}
           is_release: ${{ steps.config.outputs.is_release }}
-          default_registry_address: ${{ vars.DOCKER_REGISTRY_ADDRESS }}
+          default_registry_address: ${{ (steps.preview-provider.outputs.cloud != '') && 'localhost' || vars.DOCKER_REGISTRY_ADDRESS }}
           project_key: ${{ steps.config.outputs.project_key }}
           project_owner: ${{ steps.config.outputs.project_owner }}
 
   deploy-container:
+    if: >-
+      (needs.code-build.outputs.native_preview_cloud != '' &&
+      needs.code-build.outputs.native_preview_enabled == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'hotfix/'))) ||
+      (needs.code-build.outputs.native_preview_cloud == '' && needs.code-build.outputs.native_cloud == '' &&
+      needs.code-build.outputs.deployment_enabled == 'true' && needs.code-build.outputs.container_enabled == 'true' &&
+      needs.code-build.outputs.is_library != 'true')
     name: Deploy Container
     needs:
       - code-build
-    if: |
-      (needs.code-build.outputs.container_enabled == 'true') &&
-      (needs.code-build.outputs.deployment_enabled == 'true') &&
-      (needs.code-build.outputs.is_library != 'true')
+    permissions:
+      actions: write
+      contents: write
+      packages: write
+      statuses: write
+      pull-requests: write
+      issues: write
+      checks: write
+      id-token: none  # Azure federated deployments only: change to write in the consuming repository.
     uses: ./.github/workflows/deploy-container.yml
     with:
-      deployment_name: ${{ needs.code-build.outputs.deployment_name }}
-      cloud: ${{ needs.code-build.outputs.cloud }}
-      cloud_type: ${{ needs.code-build.outputs.cloud_type }}
-      runner_set: ${{ needs.code-build.outputs.runner_set }}
+      native_azure: ${{ needs.code-build.outputs.native_preview_cloud == 'AZURE' }}
+      preview: ${{ needs.code-build.outputs.native_preview_cloud != '' }}
+      deployment_name: ${{ needs.code-build.outputs.registry_deployment_name }}
+      cloud: ${{ needs.code-build.outputs.native_preview_cloud || needs.code-build.outputs.cloud }}
+      cloud_type: ${{ needs.code-build.outputs.registry_cloud_type }}
+      runner_set: ${{ needs.code-build.outputs.native_preview_cloud != '' && needs.code-build.outputs.native_preview_runner || needs.code-build.outputs.runner_set }}
       default_aws_region: ${{ vars.PREVIEW_AWS_REGION }}
       default_aws_sts_role_arn: ${{ vars.PREVIEW_AWS_STS_ROLE_ARN }}
       default_azure_rg: ${{ vars.PREVIEW_AZURE_RG }}
       default_registry_address: ${{ vars.PREVIEW_DOCKER_REGISTRY_ADDRESS }}
-      project_key: ${{ needs.code-build.outputs.project_key }}
-      project_owner: ${{ needs.code-build.outputs.project_owner }}
+      project_key: ${{ needs.code-build.outputs.registry_project_key }}
+      project_owner: ${{ needs.code-build.outputs.registry_project_owner }}
     secrets:
+      DIGITALOCEAN_REGISTRY_TOKEN: ${{ needs.code-build.outputs.native_preview_cloud == 'DIGITALOCEAN' && secrets.DIGITALOCEAN_REGISTRY_TOKEN || '' }}
       token: ${{ secrets.BOT_TOKEN }}
-      aws_access_key_id: ${{ secrets.BUILD_AWS_ACCESS_KEY_ID }}
-      aws_secret_access_key: ${{ secrets.BUILD_AWS_SECRET_ACCESS_KEY }}
-      azure_service_id: ${{ secrets.BUILD_AZURE_SERVICE_ID }}
-      azure_service_secret: ${{ secrets.BUILD_AZURE_SERVICE_SECRET }}
-      gcp_credentials: ${{ secrets.BUILD_GCP_CREDENTIALS }}
+      aws_access_key_id: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.BUILD_AWS_ACCESS_KEY_ID || '' }}
+      aws_secret_access_key: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.BUILD_AWS_SECRET_ACCESS_KEY || '' }}
+      azure_service_id: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.BUILD_AZURE_SERVICE_ID || '' }}
+      azure_service_secret: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.BUILD_AZURE_SERVICE_SECRET || '' }}
+      gcp_credentials: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.BUILD_GCP_CREDENTIALS || '' }}
 
   preview:
+    if: ${{ needs.code-build.outputs.native_preview_cloud == '' && needs.code-build.outputs.has_preview == 'true' }}
     name: 'Preview Deployment'
     needs:
       - code-build
       - deploy-container
-    if: needs.code-build.outputs.has_preview == 'true'
     runs-on: ${{ needs.code-build.outputs.runner_set }}
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.DEPLOYMENT_AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.DEPLOYMENT_AWS_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: ${{ vars.DEPLOYMENT_AWS_REGION }}
-      GOOGLE_CREDENTIALS: ${{ secrets.DEPLOYMENT_GCP_CREDENTIALS }}
-      ARM_CLIENT_ID: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_ID }}
-      ARM_CLIENT_SECRET: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_SECRET }}
+      AWS_ACCESS_KEY_ID: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.DEPLOYMENT_AWS_ACCESS_KEY_ID || '' }}
+      AWS_SECRET_ACCESS_KEY: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.DEPLOYMENT_AWS_SECRET_ACCESS_KEY || '' }}
+      AWS_DEFAULT_REGION: ${{ needs.code-build.outputs.native_preview_cloud == '' && vars.DEPLOYMENT_AWS_REGION || '' }}
+      GOOGLE_CREDENTIALS: ${{ needs.code-build.outputs.native_preview_cloud == '' && secrets.DEPLOY_GCP_CREDENTIALS || '' }}
     steps:
       - name: Checkout w/Blueprint
         uses: cloudopsworks/blueprints/cd/checkout@v5.10
@@ -172,9 +234,12 @@ jobs:
           blueprint_ref: 'v5.10'
 
       # Get Pipeline Config
+
       - name: Get Pipeline Config
         id: config
         uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
 
       - name: Deploy AWS
         if: ${{ steps.config.outputs.cloud == 'AWS' }}
@@ -198,27 +263,6 @@ jobs:
           cluster_name: ${{ vars.PREVIEW_AWS_EKS_CLUSTER_NAME }}
           rancher_project_id: ${{ vars.PREVIEW_RANCHER_PROJECT_ID }}
 
-      - name: Deploy Azure
-        if: ${{ steps.config.outputs.cloud == 'AZURE' }}
-        uses: ./bp/cd/deploy/preview/azure
-        with:
-          cloud_type: ${{ steps.config.outputs.cloud }}
-          token: ${{ secrets.BOT_TOKEN }}
-          azure_service_id: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_ID }}
-          azure_service_secret: ${{ secrets.DEPLOYMENT_AZURE_SERVICE_SECRET }}
-          azure_rg: ${{ steps.config.outputs.preview_azure_rg != '' && steps.config.outputs.preview_azure_rg || vars.PREVIEW_AZURE_RESOURCE_GROUP }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
-          release_name: ${{ steps.config.outputs.release_name }}
-          release_version: ${{ needs.code-build.outputs.semver }}
-          project_key: ${{ steps.config.outputs.project_key }}
-          project_owner: ${{ steps.config.outputs.project_owner }}
-          deployment_name: ${{ steps.config.outputs.deployment_name }}
-          environment: ${{ steps.config.outputs.environment }}
-          container_registry: ${{ vars.PREVIEW_DOCKER_REGISTRY_ADDRESS }}
-          pull_request_name: pr${{ github.event.pull_request.number }}
-          cluster_name: ${{ vars.PREVIEW_AZURE_AKS_CLUSTER_NAME }}
-          rancher_project_id: ${{ vars.PREVIEW_RANCHER_PROJECT_ID }}
-
       - name: Deploy GCP
         if: ${{ steps.config.outputs.cloud == 'GCP' }}
         uses: ./bp/cd/deploy/preview/gcp
@@ -229,7 +273,7 @@ jobs:
           gcp_impersonate_sa: ${{ vars.PREVIEW_CGP_IMPERSONATE_SA }}
           gcp_project: ${{ vars.PREVIEW_GCP_PROJECT }}
           gcp_region: ${{ vars.PREVIEW_GCP_REGION }}
-          terraform_state_conf: ${{ inputs.terraform_state_conf }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
           release_name: ${{ steps.config.outputs.release_name }}
           release_version: ${{ needs.code-build.outputs.semver }}
           project_key: ${{ steps.config.outputs.project_key }}
@@ -240,6 +284,142 @@ jobs:
           pull_request_name: pr${{ github.event.pull_request.number }}
           cluster_name: ${{ vars.PREVIEW_GCP_GKE_CLUSTER_NAME }}
           rancher_project_id: ${{ vars.PREVIEW_RANCHER_PROJECT_ID }}
+
+  preview-native:
+    if: >-
+      needs.code-build.outputs.native_preview_cloud == 'AZURE' &&
+      needs.code-build.outputs.native_preview_enabled == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'hotfix/'))
+    name: 'Native Preview Deployment'
+    needs:
+      - code-build
+      - deploy-container
+    runs-on: ${{ needs.code-build.outputs.native_preview_runner }}
+    environment: preview
+    permissions:
+      actions: write
+      contents: write
+      packages: write
+      statuses: write
+      pull-requests: write
+      issues: write
+      checks: write
+      id-token: write
+    concurrency:
+      group: ${{ format('native-preview-{0}-pr{1}', github.repository_id, github.event.pull_request.number) }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Check out trusted native preview configuration
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out Blueprint for native preview
+        uses: actions/checkout@v7
+        with:
+          repository: cloudopsworks/blueprints
+          ref: 'v5.10'
+          path: bp
+          persist-credentials: false
+
+      - name: Get Pipeline Config
+        id: config
+        uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+
+      - name: Deploy Azure
+        if: ${{ steps.config.outputs.cloud == 'AZURE' }}
+        uses: ./bp/cd/deploy/preview/azure
+        with:
+          secret_file_variables: ${{ secrets.PREVIEW_KUBERNETES_SECRET_FILE_VARIABLES || '{}' }}
+          cloud_type: kubernetes
+          token: ${{ github.token }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
+          release_name: ${{ steps.config.outputs.release_name }}
+          release_version: ${{ needs.code-build.outputs.semver }}
+          project_key: ${{ steps.config.outputs.project_key }}
+          deployment_name: ${{ steps.config.outputs.deployment_name }}
+          environment: ${{ steps.config.outputs.environment }}
+          pull_request_name: pr${{ github.event.pull_request.number }}
+          cluster_name: ${{ vars.PREVIEW_CLUSTER_NAME || vars.PREVIEW_AZURE_AKS_CLUSTER_NAME }}
+          image: ${{ needs.deploy-container.outputs.image }}
+          azure_service_id: ${{ vars.AZURE_CLIENT_ID }}
+          azure_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+          azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          azure_rg: ${{ vars.AZURE_RESOURCE_GROUP || vars.PREVIEW_AZURE_RESOURCE_GROUP }}
+
+  preview-native-digitalocean:
+    if: >-
+      needs.code-build.outputs.native_preview_cloud == 'DIGITALOCEAN' &&
+      needs.code-build.outputs.native_preview_enabled == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'hotfix/'))
+    name: 'DigitalOcean Preview Deployment'
+    needs:
+      - code-build
+      - deploy-container
+    runs-on: ${{ needs.code-build.outputs.native_preview_runner }}
+    environment: preview
+    permissions:
+      actions: write
+      contents: write
+      packages: write
+      statuses: write
+      pull-requests: write
+      issues: write
+      checks: write
+    concurrency:
+      group: ${{ format('native-preview-{0}-pr{1}', github.repository_id, github.event.pull_request.number) }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Check out trusted native preview configuration
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out Blueprint for native preview
+        uses: actions/checkout@v7
+        with:
+          repository: cloudopsworks/blueprints
+          ref: 'v5.10'
+          path: bp
+          persist-credentials: false
+
+      - name: Get Pipeline Config
+        id: config
+        uses: ./bp/ci/config
+        with:
+          azure_native_deployments: ${{ vars.AZURE_NATIVE_DEPLOYMENTS == 'true' }}
+
+      - name: Deploy DigitalOcean
+        if: ${{ steps.config.outputs.cloud == 'DIGITALOCEAN' }}
+        uses: ./bp/cd/deploy/preview/digitalocean
+        with:
+          secret_file_variables: ${{ secrets.PREVIEW_KUBERNETES_SECRET_FILE_VARIABLES || '{}' }}
+          cloud_type: kubernetes
+          token: ${{ github.token }}
+          terraform_state_conf: ${{ vars.DEPLOYMENT_STATE_CONF }}
+          release_name: ${{ steps.config.outputs.release_name }}
+          release_version: ${{ needs.code-build.outputs.semver }}
+          project_key: ${{ steps.config.outputs.project_key }}
+          deployment_name: ${{ steps.config.outputs.deployment_name }}
+          environment: ${{ steps.config.outputs.environment }}
+          pull_request_name: pr${{ github.event.pull_request.number }}
+          cluster_name: ${{ vars.PREVIEW_CLUSTER_NAME || vars.PREVIEW_DIGITALOCEAN_DOKS_CLUSTER_NAME }}
+          image: ${{ needs.deploy-container.outputs.image }}
+          digitalocean_token: ${{ secrets.DIGITALOCEAN_TOKEN }}
+          state_access_key_id: ${{ secrets.DO_STATE_ACCESS_KEY_ID }}
+          state_secret_access_key: ${{ secrets.DO_STATE_SECRET_ACCESS_KEY }}
 
   scan:
     name: 'Code Scan SAST/SCA/DAST'
